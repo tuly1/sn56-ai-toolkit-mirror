@@ -1,5 +1,21 @@
+import importlib.util
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
+
+import torch
+
+_TEXT_ENCODER_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "extensions_built_in/diffusion_models/krea2/src/text_encoder.py"
+)
+_TEXT_ENCODER_SPEC = importlib.util.spec_from_file_location(
+    "sn56_krea_text_encoder_contract", _TEXT_ENCODER_PATH
+)
+_TEXT_ENCODER_MODULE = importlib.util.module_from_spec(_TEXT_ENCODER_SPEC)
+assert _TEXT_ENCODER_SPEC.loader is not None
+_TEXT_ENCODER_SPEC.loader.exec_module(_TEXT_ENCODER_MODULE)
+encode_krea_prompt = _TEXT_ENCODER_MODULE.encode_krea_prompt
 
 from toolkit.lora_contracts import (
     DEFAULT_TEXT_ENCODER_TARGET_MODULES,
@@ -35,6 +51,68 @@ class KreaTextEncoderLoraContractTests(unittest.TestCase):
             ),
             targets,
         )
+
+    def test_krea_prompt_forward_retains_qwen_adapter_gradient(self):
+        class DeviceBatch(dict):
+            def to(self, device, non_blocking=False):
+                del non_blocking
+                return DeviceBatch(
+                    {key: value.to(device) for key, value in self.items()}
+                )
+
+        class Tokenizer:
+            def __call__(self, *_args, **_kwargs):
+                return DeviceBatch(
+                    {
+                        "input_ids": torch.tensor([[1, 2, 3]]),
+                        "attention_mask": torch.ones((1, 3), dtype=torch.long),
+                    }
+                )
+
+        class Processor:
+            def __call__(self, *_args, **_kwargs):
+                return DeviceBatch(
+                    {
+                        "input_ids": torch.tensor([[4, 5]]),
+                        "attention_mask": torch.ones((1, 2), dtype=torch.long),
+                    }
+                )
+
+        class Qwen3VLTextModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj_lora = torch.nn.Parameter(torch.tensor(0.5))
+
+            def forward(self, input_ids):
+                return input_ids.float().unsqueeze(-1) * self.q_proj_lora
+
+        class DummyQwen(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Qwen3VLTextModel()
+
+            @property
+            def device(self):
+                return self.model.q_proj_lora.device
+
+            def forward(self, input_ids, attention_mask, output_hidden_states):
+                del attention_mask, output_hidden_states
+                hidden = self.model(input_ids)
+                return SimpleNamespace(hidden_states=(hidden,))
+
+        qwen = DummyQwen()
+        features = encode_krea_prompt(
+            qwen,
+            Tokenizer(),
+            Processor(),
+            "gradient contract",
+            select_layers=(0,),
+            prefix_idx=0,
+        )
+        features.sum().backward()
+
+        self.assertIsNotNone(qwen.model.q_proj_lora.grad)
+        self.assertGreater(abs(qwen.model.q_proj_lora.grad.item()), 0.0)
 
     def test_non_krea_defaults_are_unchanged(self):
         self.assertEqual(

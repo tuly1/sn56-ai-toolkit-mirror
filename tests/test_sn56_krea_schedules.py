@@ -283,6 +283,17 @@ def test_strict_krea_config_rejects_top_level_and_nested_typos():
     with pytest.raises(ValueError, match="krea2_eval_sigma"):
         validate_strict_krea_train_fields(value_typo)
 
+    ema_typo = {
+        **valid,
+        "ema_config": {"use_emaa": True, "ema_decay": 0.995},
+    }
+    with pytest.raises(ValueError, match="use_emaa"):
+        validate_strict_krea_train_fields(ema_typo)
+
+    validate_strict_krea_train_fields(
+        {**valid, "ema_config": {"use_ema": True, "ema_decay": 0.995}}
+    )
+
 
 def test_strict_krea_validation_is_explicitly_opt_in():
     validate_strict_krea_train_fields({"legacy_unknown_field": True})

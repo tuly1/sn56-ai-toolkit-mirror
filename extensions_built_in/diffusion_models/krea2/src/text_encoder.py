@@ -34,7 +34,6 @@ PROMPT_TEMPLATE_ENCODE_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n"
 PROMPT_TEMPLATE_ENCODE_START_IDX = 34
 
 
-@torch.no_grad()
 def encode_krea_prompt(
     qwen,
     tokenizer,
@@ -49,7 +48,10 @@ def encode_krea_prompt(
     Returns a ``(L, num_select_layers, hidden)`` float tensor (in the encoder's
     dtype) holding the prompt + suffix token features -- the system prefix has
     been sliced off. ``L`` is the natural (unpadded) length so the caller stores
-    one tensor per prompt and pads to the batch max at the model call.
+    one tensor per prompt and pads to the batch max at the model call. Gradient
+    mode is owned by the caller: ordinary/cached encoding already runs under
+    ``no_grad``, while strict text-encoder training must retain the Qwen LoRA
+    graph.
     """
     device = qwen.device
 

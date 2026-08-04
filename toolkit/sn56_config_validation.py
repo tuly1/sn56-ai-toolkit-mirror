@@ -8,6 +8,7 @@ public configurations retain their current behaviour.
 """
 
 from collections.abc import Mapping
+import math
 from typing import Any
 
 
@@ -50,6 +51,9 @@ STRICT_KREA_TRAIN_FIELDS = frozenset(
 STRICT_KREA_TIMESTEP_TYPES = frozenset({"linear", "krea2_eval_sigmas"})
 STRICT_KREA_LR_SCHEDULERS = frozenset({"constant", "cosine_by_group"})
 COSINE_BY_GROUP_CONFIG_FIELDS = frozenset({"min_lr_by_initial_lr"})
+EMA_CONFIG_FIELDS = frozenset(
+    {"use_ema", "ema_decay", "use_feedback", "param_multiplier"}
+)
 
 
 def validate_strict_krea_train_fields(kwargs: Mapping[str, Any]) -> None:
@@ -115,3 +119,34 @@ def validate_strict_krea_train_fields(kwargs: Mapping[str, Any]) -> None:
         raise ValueError(
             "lr_scheduler_params must be empty for constant in strict Krea mode"
         )
+
+    ema_config = kwargs.get("ema_config")
+    if ema_config is not None:
+        if not isinstance(ema_config, Mapping):
+            raise ValueError("ema_config must be a mapping in strict Krea mode")
+        unknown_ema_fields = sorted(set(ema_config) - EMA_CONFIG_FIELDS)
+        if unknown_ema_fields:
+            raise ValueError(
+                "Unknown strict Krea ema_config field(s): "
+                + ", ".join(unknown_ema_fields)
+            )
+        if "use_ema" not in ema_config or not isinstance(
+            ema_config["use_ema"], bool
+        ):
+            raise ValueError("ema_config.use_ema must be a boolean")
+        for field in ("use_feedback",):
+            if field in ema_config and not isinstance(ema_config[field], bool):
+                raise ValueError(f"ema_config.{field} must be a boolean")
+        for field in ("ema_decay", "param_multiplier"):
+            if field not in ema_config:
+                continue
+            value = ema_config[field]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"ema_config.{field} must be a finite number")
+            value = float(value)
+            if not math.isfinite(value):
+                raise ValueError(f"ema_config.{field} must be a finite number")
+            if field == "ema_decay" and not 0.0 <= value <= 1.0:
+                raise ValueError("ema_config.ema_decay must be between 0 and 1")
+            if field == "param_multiplier" and value <= 0.0:
+                raise ValueError("ema_config.param_multiplier must be positive")
