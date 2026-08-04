@@ -27,7 +27,7 @@ from toolkit.clip_vision_adapter import ClipVisionAdapter
 from toolkit.custom_adapter import CustomAdapter
 from toolkit.data_loader import get_dataloader_from_datasets, trigger_dataloader_setup_epoch
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO
-from toolkit.ema import ExponentialMovingAverage
+from toolkit.ema import ExponentialMovingAverage, load_ema_state, save_ema_state
 from toolkit.embedding import Embedding
 from toolkit.image_utils import show_tensors, show_latents, reduce_contrast
 from toolkit.ip_adapter import IPAdapter
@@ -74,6 +74,7 @@ import diffusers
 import hashlib
 
 from toolkit.util.blended_blur_noise import get_blended_blur_noise
+from toolkit.training_semantics import pyramid_noise_like
 from toolkit.util.get_model import get_model_class
 from toolkit.basic import flush
 
@@ -681,6 +682,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         print_acc(f"Saved checkpoint to {file_path}")
 
         # save optimizer
+        optimizer_state_saved = False
         if self.optimizer is not None:
             try:
                 filename = f'optimizer.pt'
@@ -691,6 +693,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     state_dict = self.optimizer.state_dict()
                 torch.save(state_dict, file_path)
                 print_acc(f"Saved optimizer to {file_path}")
+                optimizer_state_saved = True
             except Exception as e:
                 print_acc(e)
                 print_acc("Could not save optimizer")
@@ -700,6 +703,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         if self.ema is not None:
             self.ema.train()
+            if optimizer_state_saved:
+                ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
+                try:
+                    save_ema_state(self.ema, ema_state_file_path)
+                    print_acc(f"Saved EMA state to {ema_state_file_path}")
+                except Exception as e:
+                    print_acc(e)
+                    print_acc("Could not save EMA state")
         flush()
 
     # Called before the model is loaded
@@ -1004,6 +1015,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     batch_size=batch_size,
                     noise_offset=self.train_config.noise_offset,
                 ).to(self.device_torch, dtype=dtype)
+
+        noise = pyramid_noise_like(
+            noise,
+            iterations=self.train_config.multires_noise_iterations,
+            discount=self.train_config.multires_noise_discount,
+        )
         
         if self.train_config.blended_blur_noise:
             noise = get_blended_blur_noise(
@@ -2005,6 +2022,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.optimizer.enable_paramiter_swapping(self.train_config.paramiter_swapping_factor)
 
         # check if it exists
+        optimizer_state_loaded = False
         optimizer_state_filename = f'optimizer.pt'
         optimizer_state_file_path = os.path.join(self.save_root, optimizer_state_filename)
         if os.path.exists(optimizer_state_file_path):
@@ -2028,6 +2046,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     optimizer_state_dict = torch.load(optimizer_state_file_path, weights_only=True)
                     optimizer.load_state_dict(optimizer_state_dict)
                     del optimizer_state_dict
+                    optimizer_state_loaded = True
                     flush()
                 except Exception as e:
                     print_acc(f"Failed to load optimizer state from {optimizer_state_file_path}")
@@ -2045,6 +2064,19 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         # set up the ema now that the optimizer (and its params) are ready
         self.setup_ema()
+        if self.ema is not None and optimizer_state_loaded:
+            ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
+            if os.path.exists(ema_state_file_path):
+                try:
+                    print_acc(f"Loading EMA state from {ema_state_file_path}")
+                    load_ema_state(self.ema, ema_state_file_path)
+                    print_acc(f"Loaded EMA state from {ema_state_file_path}")
+                except Exception as e:
+                    # A failed load may have partially mutated the object. Start
+                    # fresh rather than resuming a mixed EMA state.
+                    print_acc(f"Failed to load EMA state from {ema_state_file_path}")
+                    print_acc(e)
+                    self.setup_ema()
 
         lr_scheduler_params = self.train_config.lr_scheduler_params
 

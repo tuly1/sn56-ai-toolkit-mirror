@@ -2,6 +2,7 @@ from __future__ import division
 from __future__ import unicode_literals
 
 from typing import Iterable, Optional
+import os
 import weakref
 import copy
 import contextlib
@@ -345,3 +346,91 @@ class ExponentialMovingAverage:
             with torch.no_grad():
                 self.restore()
                 self._is_train_mode = True
+
+
+EMA_STATE_FORMAT_VERSION = 1
+
+
+def save_ema_state(ema: ExponentialMovingAverage, file_path: str) -> None:
+    """Atomically persist exact resumable EMA and live-training parameters."""
+
+    state = ema.state_dict()
+    if state["collected_params"] is None:
+        raise RuntimeError(
+            "EMA resume state must be saved after an eval/train checkpoint swap"
+        )
+    resumable_state = {
+        "format_version": EMA_STATE_FORMAT_VERSION,
+        "decay": state["decay"],
+        "num_updates": state["num_updates"],
+        "shadow_params": state["shadow_params"],
+        # The model checkpoint contains EMA weights.  Keep the pre-swap live
+        # parameters separately so optimizer + EMA resume continues from the
+        # exact training state rather than from the averaged export.
+        "training_params": state["collected_params"],
+        # Never restore the object in eval mode.  training_params are copied
+        # directly into the live parameters during load instead.
+        "collected_params": None,
+    }
+    temporary_path = f"{file_path}.tmp"
+    try:
+        torch.save(resumable_state, temporary_path)
+        os.replace(temporary_path, file_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def load_ema_state(ema: ExponentialMovingAverage, file_path: str) -> None:
+    """Load an EMA sidecar and validate its on-disk format before mutation."""
+
+    state = torch.load(file_path, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict):
+        raise ValueError("EMA state must be a dictionary")
+    if state.get("format_version") != EMA_STATE_FORMAT_VERSION:
+        raise ValueError(
+            f"Unsupported EMA state format version: {state.get('format_version')}"
+        )
+    required_keys = {
+        "decay",
+        "num_updates",
+        "shadow_params",
+        "training_params",
+        "collected_params",
+    }
+    missing_keys = required_keys.difference(state)
+    if missing_keys:
+        raise ValueError(f"EMA state is missing keys: {sorted(missing_keys)}")
+    if state["collected_params"] is not None:
+        raise ValueError("EMA resume state must not contain transient collected_params")
+
+    shadow_params = state["shadow_params"]
+    training_params = state["training_params"]
+    live_params = list(ema._get_parameters(None))
+    if not isinstance(shadow_params, list) or not isinstance(training_params, list):
+        raise ValueError("EMA shadow_params and training_params must be lists")
+    if len(shadow_params) != len(live_params) or len(training_params) != len(live_params):
+        raise ValueError(
+            "Tried to load EMA state with the wrong number of parameters."
+        )
+    for shadow_param, training_param, live_param in zip(
+        shadow_params, training_params, live_params
+    ):
+        if not isinstance(shadow_param, torch.Tensor) or not isinstance(training_param, torch.Tensor):
+            raise ValueError("EMA shadow_params and training_params must contain tensors")
+        if shadow_param.shape != live_param.shape or training_param.shape != live_param.shape:
+            raise ValueError("EMA state parameter shapes do not match live parameters")
+
+    ema.load_state_dict(
+        {
+            "decay": state["decay"],
+            "num_updates": state["num_updates"],
+            "shadow_params": shadow_params,
+            "collected_params": None,
+        }
+    )
+    with torch.no_grad():
+        for training_param, live_param in zip(training_params, live_params):
+            live_param.copy_(
+                training_param.to(device=live_param.device, dtype=live_param.dtype)
+            )

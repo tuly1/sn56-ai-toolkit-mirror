@@ -1,0 +1,101 @@
+from pathlib import Path
+import sys
+import types
+
+import pytest
+import torch
+
+# EMA imports one optimizer utility whose optional quantization dependency is
+# irrelevant to these CPU state tests.  Supply only its type marker when the
+# optional package is not installed in the test environment.
+try:
+    import optimum.quanto  # noqa: F401
+except ModuleNotFoundError:
+    optimum_module = types.ModuleType("optimum")
+    quanto_module = types.ModuleType("optimum.quanto")
+    quanto_module.QBytesTensor = type("QBytesTensor", (), {})
+    optimum_module.quanto = quanto_module
+    sys.modules["optimum"] = optimum_module
+    sys.modules["optimum.quanto"] = quanto_module
+
+from toolkit.ema import (
+    EMA_STATE_FORMAT_VERSION,
+    ExponentialMovingAverage,
+    load_ema_state,
+    save_ema_state,
+)
+
+
+def test_ema_state_round_trip_without_transient_eval_parameters(tmp_path: Path):
+    parameter = torch.nn.Parameter(torch.tensor([1.0, -2.0]))
+    ema = ExponentialMovingAverage([parameter], decay=0.8, use_num_updates=True)
+    parameter.data.copy_(torch.tensor([3.0, 4.0]))
+    ema.update()
+    expected_shadow = ema.shadow_params[0].clone()
+
+    # Exercise the same eval/train swap used by checkpoint saving.  The
+    # collected raw weights must not leak into the persisted resume sidecar.
+    ema.eval()
+    assert ema.collected_params is not None
+    ema.train()
+
+    state_path = tmp_path / "ema.pt"
+    save_ema_state(ema, str(state_path))
+    raw_state = torch.load(state_path, map_location="cpu", weights_only=True)
+
+    assert raw_state["format_version"] == EMA_STATE_FORMAT_VERSION
+    assert raw_state["collected_params"] is None
+    torch.testing.assert_close(raw_state["training_params"][0], torch.tensor([3.0, 4.0]))
+    assert not (tmp_path / "ema.pt.tmp").exists()
+
+    restored_parameter = torch.nn.Parameter(torch.tensor([20.0, 30.0]))
+    restored = ExponentialMovingAverage(
+        [restored_parameter], decay=0.1, use_num_updates=True
+    )
+    load_ema_state(restored, str(state_path))
+
+    assert restored.decay == ema.decay
+    assert restored.num_updates == ema.num_updates
+    assert restored.collected_params is None
+    torch.testing.assert_close(restored.shadow_params[0], expected_shadow)
+    torch.testing.assert_close(restored_parameter, torch.tensor([3.0, 4.0]))
+
+
+def test_ema_resume_rejects_wrong_parameter_topology(tmp_path: Path):
+    source_parameter = torch.nn.Parameter(torch.tensor([1.0]))
+    source = ExponentialMovingAverage([source_parameter], decay=0.8)
+    source.eval()
+    source.train()
+    state_path = tmp_path / "ema.pt"
+    save_ema_state(source, str(state_path))
+
+    first = torch.nn.Parameter(torch.tensor([1.0]))
+    second = torch.nn.Parameter(torch.tensor([2.0]))
+    target = ExponentialMovingAverage([first, second], decay=0.8)
+
+    with pytest.raises(ValueError, match="wrong number of parameters"):
+        load_ema_state(target, str(state_path))
+
+
+def test_ema_resume_rejects_unknown_format_before_mutation(tmp_path: Path):
+    parameter = torch.nn.Parameter(torch.tensor([1.0]))
+    ema = ExponentialMovingAverage([parameter], decay=0.8)
+    original_shadow = ema.shadow_params[0].clone()
+    state_path = tmp_path / "ema.pt"
+    torch.save(
+        {
+            "format_version": EMA_STATE_FORMAT_VERSION + 1,
+            "decay": 0.1,
+            "num_updates": None,
+            "shadow_params": [torch.tensor([99.0])],
+            "training_params": [torch.tensor([1.0])],
+            "collected_params": None,
+        },
+        state_path,
+    )
+
+    with pytest.raises(ValueError, match="Unsupported EMA state format"):
+        load_ema_state(ema, str(state_path))
+
+    assert ema.decay == 0.8
+    torch.testing.assert_close(ema.shadow_params[0], original_shadow)
