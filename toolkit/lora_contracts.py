@@ -17,6 +17,17 @@ PIXART_TEXT_ENCODER_TARGET_MODULES = ("T5EncoderModel",)
 KREA2_TEXT_ENCODER_TARGET_MODULES = ("Qwen3VLTextModel",)
 
 
+def strict_text_encoder_targets(
+    train_config: Any,
+    explicit_targets: Iterable[str] | None,
+) -> Iterable[str] | None:
+    """Expose model-specific TE targets only to the strict Krea contract."""
+
+    if not getattr(train_config, "sn56_strict_krea_fields", False):
+        return None
+    return explicit_targets
+
+
 def resolve_text_encoder_target_modules(
     override: Iterable[str] | None,
     *,

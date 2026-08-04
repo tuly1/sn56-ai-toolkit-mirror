@@ -8,6 +8,7 @@ from toolkit.lora_contracts import (
     lora_optimizer_lr_kwargs,
     require_explicit_text_encoder_loras,
     resolve_text_encoder_target_modules,
+    strict_text_encoder_targets,
 )
 
 
@@ -19,6 +20,20 @@ class KreaTextEncoderLoraContractTests(unittest.TestCase):
                 is_pixart=False,
             ),
             ("Qwen3VLTextModel",),
+        )
+
+    def test_krea_explicit_targets_are_strictly_opt_in(self):
+        targets = KREA2_TEXT_ENCODER_TARGET_MODULES
+        self.assertIsNone(
+            strict_text_encoder_targets(
+                SimpleNamespace(sn56_strict_krea_fields=False), targets
+            )
+        )
+        self.assertEqual(
+            strict_text_encoder_targets(
+                SimpleNamespace(sn56_strict_krea_fields=True), targets
+            ),
+            targets,
         )
 
     def test_non_krea_defaults_are_unchanged(self):

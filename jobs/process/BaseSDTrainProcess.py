@@ -40,6 +40,7 @@ from toolkit.lora_special import LoRASpecialNetwork
 from toolkit.lora_contracts import (
     lora_optimizer_lr_kwargs,
     require_explicit_text_encoder_loras,
+    strict_text_encoder_targets,
 )
 from toolkit.lorm import convert_diffusers_unet_to_lorm, count_parameters, print_lorm_extract_details, \
     lorm_ignore_if_contains, lorm_parameter_threshold, LORM_TARGET_REPLACE_MODULE
@@ -1789,8 +1790,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 
                 if hasattr(self.sd, 'target_lora_modules'):
                     network_kwargs['target_lin_modules'] = self.sd.target_lora_modules
-                explicit_text_encoder_targets = getattr(
-                    self.sd, 'target_text_encoder_lora_modules', None
+                explicit_text_encoder_targets = strict_text_encoder_targets(
+                    self.train_config,
+                    getattr(self.sd, 'target_text_encoder_lora_modules', None),
                 )
                 if explicit_text_encoder_targets is not None:
                     network_kwargs['target_text_encoder_modules'] = list(
