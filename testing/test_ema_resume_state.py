@@ -1,4 +1,5 @@
 from pathlib import Path
+from importlib.machinery import ModuleSpec
 import sys
 import types
 
@@ -13,6 +14,12 @@ try:
 except ModuleNotFoundError:
     optimum_module = types.ModuleType("optimum")
     quanto_module = types.ModuleType("optimum.quanto")
+    # Keep the optional-dependency shim importlib-compatible.  Diffusers probes
+    # ``find_spec('optimum')`` during another contract module's collection; a
+    # bare ModuleType in sys.modules makes that probe raise ValueError.
+    optimum_module.__spec__ = ModuleSpec("optimum", loader=None, is_package=True)
+    optimum_module.__path__ = []
+    quanto_module.__spec__ = ModuleSpec("optimum.quanto", loader=None)
     quanto_module.QBytesTensor = type("QBytesTensor", (), {})
     optimum_module.quanto = quanto_module
     sys.modules["optimum"] = optimum_module
