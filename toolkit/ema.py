@@ -351,6 +351,12 @@ class ExponentialMovingAverage:
 EMA_STATE_FORMAT_VERSION = 1
 
 
+def resumable_ema_enabled(train_config) -> bool:
+    """Keep EMA sidecars dormant outside the owned strict Krea contract."""
+
+    return bool(getattr(train_config, "sn56_strict_krea_fields", False))
+
+
 def save_ema_state(ema: ExponentialMovingAverage, file_path: str) -> None:
     """Atomically persist exact resumable EMA and live-training parameters."""
 

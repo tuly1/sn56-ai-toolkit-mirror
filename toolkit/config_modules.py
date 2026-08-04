@@ -9,7 +9,7 @@ import torchaudio
 from toolkit.audio.album_artwork import add_album_artwork
 from toolkit.prompt_utils import PromptEmbeds
 from toolkit.sn56_config_validation import validate_strict_krea_train_fields
-from toolkit.training_semantics import validate_multires_noise_config
+from toolkit.training_semantics import resolve_multires_noise_config
 from torchao.quantization.quant_primitives import _DTYPE_TO_BIT_WIDTH
 
 ImgExt = Literal['jpg', 'png', 'webp']
@@ -390,9 +390,10 @@ class TrainConfig:
         # this should balance the learning rate across all timesteps over time
         self.learnable_snr_gos = kwargs.get('learnable_snr_gos', False)
         self.noise_offset = kwargs.get('noise_offset', 0.0)
-        self.multires_noise_iterations, self.multires_noise_discount = validate_multires_noise_config(
-            kwargs.get('multires_noise_iterations', 0),
-            kwargs.get('multires_noise_discount', 0.3),
+        self.multires_noise_iterations, self.multires_noise_discount = resolve_multires_noise_config(
+            strict_krea_fields=self.sn56_strict_krea_fields,
+            iterations=kwargs.get('multires_noise_iterations', 0),
+            discount=kwargs.get('multires_noise_discount', 0.3),
         )
         self.skip_first_sample = kwargs.get('skip_first_sample', False)
         self.force_first_sample = kwargs.get('force_first_sample', False)

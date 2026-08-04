@@ -65,10 +65,23 @@ class KreaTextEncoderLoraContractTests(unittest.TestCase):
             lr=1e-4,
             unet_lr=1e-4,
             text_encoder_lr=2.5e-7,
+            sn56_strict_krea_fields=True,
         )
         self.assertEqual(
             lora_optimizer_lr_kwargs(config),
             {"text_encoder_lr": 2.5e-7, "unet_lr": 1e-4},
+        )
+
+    def test_optimizer_groups_preserve_legacy_global_lr_when_not_strict(self):
+        config = SimpleNamespace(
+            lr=4e-4,
+            unet_lr=1e-4,
+            text_encoder_lr=2.5e-7,
+            sn56_strict_krea_fields=False,
+        )
+        self.assertEqual(
+            lora_optimizer_lr_kwargs(config),
+            {"text_encoder_lr": 4e-4, "unet_lr": 4e-4},
         )
 
 

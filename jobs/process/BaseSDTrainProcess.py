@@ -27,7 +27,12 @@ from toolkit.clip_vision_adapter import ClipVisionAdapter
 from toolkit.custom_adapter import CustomAdapter
 from toolkit.data_loader import get_dataloader_from_datasets, trigger_dataloader_setup_epoch
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO
-from toolkit.ema import ExponentialMovingAverage, load_ema_state, save_ema_state
+from toolkit.ema import (
+    ExponentialMovingAverage,
+    load_ema_state,
+    resumable_ema_enabled,
+    save_ema_state,
+)
 from toolkit.embedding import Embedding
 from toolkit.image_utils import show_tensors, show_latents, reduce_contrast
 from toolkit.ip_adapter import IPAdapter
@@ -703,7 +708,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         if self.ema is not None:
             self.ema.train()
-            if optimizer_state_saved:
+            if optimizer_state_saved and resumable_ema_enabled(self.train_config):
                 ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
                 try:
                     save_ema_state(self.ema, ema_state_file_path)
@@ -1979,11 +1984,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # params = self.get_params()
             if len(params) == 0:
                 # will only return savable weights and ones with grad
+                optimizer_lrs = lora_optimizer_lr_kwargs(self.train_config)
                 params = self.sd.prepare_optimizer_params(
                     unet=self.train_config.train_unet,
                     text_encoder=self.train_config.train_text_encoder,
-                    text_encoder_lr=self.train_config.text_encoder_lr,
-                    unet_lr=self.train_config.unet_lr,
+                    text_encoder_lr=optimizer_lrs['text_encoder_lr'],
+                    unet_lr=optimizer_lrs['unet_lr'],
                     default_lr=self.train_config.lr,
                     refiner=self.train_config.train_refiner and self.sd.refiner_unet is not None,
                     refiner_lr=self.train_config.refiner_lr,
@@ -2064,7 +2070,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         # set up the ema now that the optimizer (and its params) are ready
         self.setup_ema()
-        if self.ema is not None and optimizer_state_loaded:
+        if (
+            self.ema is not None
+            and optimizer_state_loaded
+            and resumable_ema_enabled(self.train_config)
+        ):
             ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
             if os.path.exists(ema_state_file_path):
                 try:

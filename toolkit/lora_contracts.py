@@ -58,8 +58,19 @@ def require_explicit_text_encoder_loras(
 
 
 def lora_optimizer_lr_kwargs(train_config: Any) -> dict[str, float]:
-    """Build LoRA optimizer-group LRs without collapsing them to global ``lr``."""
+    """Build optimizer-group LRs with an opt-in split for strict Krea runs.
 
+    ai-toolkit historically parsed ``unet_lr`` and ``text_encoder_lr`` but
+    collapsed both LoRA groups back to the global ``lr``. Preserve that exact
+    behavior for every ordinary config; only the owned strict Krea contract may
+    activate separate group rates.
+    """
+
+    if not getattr(train_config, "sn56_strict_krea_fields", False):
+        return {
+            "text_encoder_lr": train_config.lr,
+            "unet_lr": train_config.lr,
+        }
     return {
         "text_encoder_lr": train_config.text_encoder_lr,
         "unet_lr": train_config.unet_lr,

@@ -22,8 +22,17 @@ from toolkit.ema import (
     EMA_STATE_FORMAT_VERSION,
     ExponentialMovingAverage,
     load_ema_state,
+    resumable_ema_enabled,
     save_ema_state,
 )
+
+
+def test_resumable_ema_sidecar_is_strictly_opt_in():
+    assert resumable_ema_enabled(types.SimpleNamespace(sn56_strict_krea_fields=True))
+    assert not resumable_ema_enabled(
+        types.SimpleNamespace(sn56_strict_krea_fields=False)
+    )
+    assert not resumable_ema_enabled(types.SimpleNamespace())
 
 
 def test_ema_state_round_trip_without_transient_eval_parameters(tmp_path: Path):

@@ -46,6 +46,19 @@ def validate_multires_noise_config(iterations: int, discount: float) -> Tuple[in
     return iterations, discount
 
 
+def resolve_multires_noise_config(
+    *,
+    strict_krea_fields: bool,
+    iterations: int,
+    discount: float,
+) -> Tuple[int, float]:
+    """Activate multires noise only inside the owned strict Krea contract."""
+
+    if not strict_krea_fields:
+        return 0, 0.3
+    return validate_multires_noise_config(iterations, discount)
+
+
 def pyramid_noise_like(
     noise: torch.Tensor,
     *,

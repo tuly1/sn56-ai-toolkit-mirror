@@ -10,6 +10,7 @@ from toolkit.training_semantics import (
     apply_differential_guidance,
     differential_guidance_is_active,
     pyramid_noise_like,
+    resolve_multires_noise_config,
     validate_multires_noise_config,
 )
 
@@ -105,6 +106,19 @@ def test_inactive_multires_noise_is_identity_and_does_not_consume_rng():
     assert result is noise
     torch.testing.assert_close(generator.get_state(), state_before, rtol=0, atol=0)
     assert ratios.getstate() == ratio_state_before
+
+
+def test_multires_config_is_inert_without_strict_krea_contract():
+    assert resolve_multires_noise_config(
+        strict_krea_fields=False,
+        iterations=6,
+        discount=0.9,
+    ) == (0, 0.3)
+    assert resolve_multires_noise_config(
+        strict_krea_fields=True,
+        iterations=6,
+        discount=0.3,
+    ) == (6, 0.3)
 
 
 def test_multires_noise_is_cpu_deterministic_and_normalized():
