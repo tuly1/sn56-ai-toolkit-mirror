@@ -6,7 +6,8 @@ numerical behavior can be exercised on CPU without constructing a model.
 
 import math
 from numbers import Real
-from typing import Optional, Tuple
+import random
+from typing import Callable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -51,13 +52,17 @@ def pyramid_noise_like(
     iterations: int,
     discount: float,
     generator: Optional[torch.Generator] = None,
+    ratio_source: Optional[Callable[[], float]] = None,
 ) -> torch.Tensor:
     """Add Kohya-style multi-resolution noise and normalize its variance.
 
-    A supplied generator makes both the random pyramid ratios and noise draws
-    deterministic.  It must be compatible with ``noise.device``.  With zero
+    The reference algorithm draws pyramid ratios from Python's RNG and tensors
+    from Torch's device RNG. Keeping those streams separate also avoids six
+    accelerator synchronizations per training step (which a GPU ``.item()``
+    implementation would introduce). ``generator`` controls tensor draws and
+    ``ratio_source`` can bind the Python-ratio stream in tests. With zero
     iterations the original tensor is returned without validation, allocation,
-    or RNG consumption; this is the byte-equivalent inactive path.
+    or consuming either RNG; this is the byte-equivalent inactive path.
     """
 
     iterations, discount = validate_multires_noise_config(iterations, discount)
@@ -78,10 +83,17 @@ def pyramid_noise_like(
 
     batch, channels, height, width = noise.shape
     result = noise.clone()
+    draw_ratio = random.random if ratio_source is None else ratio_source
     for iteration in range(iterations):
-        ratio = 2.0 + 2.0 * torch.rand(
-            (), device=noise.device, generator=generator
-        ).item()
+        ratio_draw = draw_ratio()
+        if (
+            isinstance(ratio_draw, bool)
+            or not isinstance(ratio_draw, Real)
+            or not math.isfinite(float(ratio_draw))
+            or not 0.0 <= float(ratio_draw) < 1.0
+        ):
+            raise ValueError("multi-resolution ratio source must return [0, 1)")
+        ratio = 2.0 + 2.0 * float(ratio_draw)
         level_height = max(1, int(height / (ratio ** iteration)))
         level_width = max(1, int(width / (ratio ** iteration)))
         level_noise = torch.randn(
@@ -114,3 +126,23 @@ def apply_differential_guidance(
     """Apply differential guidance independently of classifier-free guidance."""
 
     return noise_prediction + scale * (target - noise_prediction)
+
+
+def differential_guidance_is_active(
+    *,
+    do_differential_guidance: bool,
+    do_guidance_loss: bool,
+    strict_krea_fields: bool,
+) -> bool:
+    """Preserve legacy gating while enabling the strict Week-6 contract.
+
+    Historically ai-toolkit only applied differential guidance inside the
+    separate guidance-loss mode.  Some existing configs (including our
+    immutable fallback) carry ``do_differential_guidance: true`` while relying
+    on that behavior.  Only the opt-in strict Krea schema makes the flag
+    independent, so repinning the runtime cannot silently change incumbents.
+    """
+
+    return bool(
+        do_differential_guidance and (do_guidance_loss or strict_krea_fields)
+    )

@@ -1,5 +1,6 @@
 import ast
 from pathlib import Path
+import random
 
 import pytest
 import torch
@@ -7,6 +8,7 @@ import torch
 from toolkit.training_semantics import (
     MAX_MULTIRES_NOISE_ITERATIONS,
     apply_differential_guidance,
+    differential_guidance_is_active,
     pyramid_noise_like,
     validate_multires_noise_config,
 )
@@ -39,7 +41,7 @@ def test_differential_guidance_math():
     )
 
 
-def test_differential_guidance_is_not_nested_under_guidance_loss():
+def test_differential_guidance_execution_is_not_nested_under_guidance_loss():
     source_path = REPO_ROOT / "extensions_built_in" / "sd_trainer" / "SDTrainer.py"
     tree = ast.parse(source_path.read_text())
     guidance_loss_if = None
@@ -50,7 +52,11 @@ def test_differential_guidance_is_not_nested_under_guidance_loss():
         name = _attribute_name(node.test)
         if name == "self.train_config.do_guidance_loss":
             guidance_loss_if = node
-        elif name == "self.train_config.do_differential_guidance":
+        elif any(
+            isinstance(child, ast.Call)
+            and _attribute_name(child.func) == "differential_guidance_is_active"
+            for child in ast.walk(node.test)
+        ):
             differential_if = node
 
     assert guidance_loss_if is not None
@@ -58,38 +64,69 @@ def test_differential_guidance_is_not_nested_under_guidance_loss():
     assert differential_if not in ast.walk(guidance_loss_if)
 
 
+def test_ungated_guidance_is_strict_opt_in_and_legacy_behavior_is_preserved():
+    assert not differential_guidance_is_active(
+        do_differential_guidance=True,
+        do_guidance_loss=False,
+        strict_krea_fields=False,
+    )
+    assert differential_guidance_is_active(
+        do_differential_guidance=True,
+        do_guidance_loss=False,
+        strict_krea_fields=True,
+    )
+    assert differential_guidance_is_active(
+        do_differential_guidance=True,
+        do_guidance_loss=True,
+        strict_krea_fields=False,
+    )
+    assert not differential_guidance_is_active(
+        do_differential_guidance=False,
+        do_guidance_loss=True,
+        strict_krea_fields=True,
+    )
+
+
 def test_inactive_multires_noise_is_identity_and_does_not_consume_rng():
     noise = torch.zeros((1, 2, 8, 8), dtype=torch.float32)
     generator = torch.Generator(device="cpu").manual_seed(1234)
     state_before = generator.get_state().clone()
+    ratios = random.Random(888)
+    ratio_state_before = ratios.getstate()
 
     result = pyramid_noise_like(
         noise,
         iterations=0,
         discount=0.3,
         generator=generator,
+        ratio_source=ratios.random,
     )
 
     assert result is noise
     torch.testing.assert_close(generator.get_state(), state_before, rtol=0, atol=0)
+    assert ratios.getstate() == ratio_state_before
 
 
 def test_multires_noise_is_cpu_deterministic_and_normalized():
     noise = torch.linspace(-1.0, 1.0, 2 * 3 * 16 * 12).reshape(2, 3, 16, 12)
     first_generator = torch.Generator(device="cpu").manual_seed(7821)
     second_generator = torch.Generator(device="cpu").manual_seed(7821)
+    first_ratios = random.Random(9812)
+    second_ratios = random.Random(9812)
 
     first = pyramid_noise_like(
         noise,
         iterations=6,
         discount=0.3,
         generator=first_generator,
+        ratio_source=first_ratios.random,
     )
     second = pyramid_noise_like(
         noise,
         iterations=6,
         discount=0.3,
         generator=second_generator,
+        ratio_source=second_ratios.random,
     )
 
     assert first.shape == noise.shape
@@ -99,6 +136,18 @@ def test_multires_noise_is_cpu_deterministic_and_normalized():
     torch.testing.assert_close(first, second, rtol=0, atol=0)
     torch.testing.assert_close(first.std(), torch.tensor(1.0), rtol=1e-6, atol=1e-6)
     assert torch.isfinite(first).all()
+
+
+def test_multires_ratio_source_is_strictly_validated():
+    noise = torch.zeros((1, 2, 8, 8), dtype=torch.float32)
+    for invalid in (-0.1, 1.0, float("nan"), True, "0.5"):
+        with pytest.raises(ValueError, match="ratio source"):
+            pyramid_noise_like(
+                noise,
+                iterations=1,
+                discount=0.3,
+                ratio_source=lambda value=invalid: value,
+            )
 
 
 @pytest.mark.parametrize("iterations", [True, 1.5, -1, MAX_MULTIRES_NOISE_ITERATIONS + 1])
