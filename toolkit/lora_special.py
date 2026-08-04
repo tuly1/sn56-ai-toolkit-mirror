@@ -12,6 +12,7 @@ from transformers import CLIPTextModel
 from toolkit.models.lokr import LokrModule
 
 from .config_modules import NetworkConfig
+from .lora_contracts import resolve_text_encoder_target_modules
 from .lorm import count_parameters
 from .network_mixins import ToolkitNetworkMixin, ToolkitModuleMixin, ExtractableModuleMixin
 
@@ -191,6 +192,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
             attn_only: bool = False,
             target_lin_modules=LoRANetwork.UNET_TARGET_REPLACE_MODULE,
             target_conv_modules=LoRANetwork.UNET_TARGET_REPLACE_MODULE_CONV2D_3X3,
+            target_text_encoder_modules: Optional[List[str]] = None,
             network_type: str = "lora",
             full_train_in_out: bool = False,
             transformer_only: bool = False,
@@ -486,10 +488,10 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                     index = None
                     print(f"create LoRA for Text Encoder:")
 
-                replace_modules = LoRANetwork.TEXT_ENCODER_TARGET_REPLACE_MODULE
-
-                if self.is_pixart:
-                    replace_modules = ["T5EncoderModel"]
+                replace_modules = resolve_text_encoder_target_modules(
+                    target_text_encoder_modules,
+                    is_pixart=self.is_pixart,
+                )
 
                 text_encoder_loras, skipped = create_modules(False, index, text_encoder, replace_modules)
                 self.text_encoder_loras.extend(text_encoder_loras)
@@ -594,5 +596,4 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                 all_params.append({"lr": unet_lr, "params": list(self.unet_conv_out.parameters())})
 
         return all_params
-
 

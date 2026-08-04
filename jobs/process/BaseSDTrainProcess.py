@@ -32,6 +32,10 @@ from toolkit.embedding import Embedding
 from toolkit.image_utils import show_tensors, show_latents, reduce_contrast
 from toolkit.ip_adapter import IPAdapter
 from toolkit.lora_special import LoRASpecialNetwork
+from toolkit.lora_contracts import (
+    lora_optimizer_lr_kwargs,
+    require_explicit_text_encoder_loras,
+)
 from toolkit.lorm import convert_diffusers_unet_to_lorm, count_parameters, print_lorm_extract_details, \
     lorm_ignore_if_contains, lorm_parameter_threshold, LORM_TARGET_REPLACE_MODULE
 from toolkit.lycoris_special import LycorisSpecialNetwork
@@ -1763,6 +1767,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 
                 if hasattr(self.sd, 'target_lora_modules'):
                     network_kwargs['target_lin_modules'] = self.sd.target_lora_modules
+                explicit_text_encoder_targets = getattr(
+                    self.sd, 'target_text_encoder_lora_modules', None
+                )
+                if explicit_text_encoder_targets is not None:
+                    network_kwargs['target_text_encoder_modules'] = list(
+                        explicit_text_encoder_targets
+                    )
 
                 self.network = NetworkClass(
                     text_encoder=text_encoder,
@@ -1794,6 +1805,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     is_transformer=self.sd.is_transformer,
                     base_model=self.sd,
                     **network_kwargs
+                )
+
+                require_explicit_text_encoder_loras(
+                    train_text_encoder=self.train_config.train_text_encoder,
+                    explicit_targets=explicit_text_encoder_targets,
+                    created_modules=len(
+                        getattr(self.network, 'text_encoder_loras', ())
+                    ),
                 )
 
 
@@ -1833,10 +1852,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 flush()
 
                 # LyCORIS doesnt have default_lr
-                config = {
-                    'text_encoder_lr': self.train_config.lr,
-                    'unet_lr': self.train_config.lr,
-                }
+                config = lora_optimizer_lr_kwargs(self.train_config)
                 sig = inspect.signature(self.network.prepare_optimizer_params)
                 if 'default_lr' in sig.parameters:
                     config['default_lr'] = self.train_config.lr
@@ -1949,8 +1965,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 params = self.sd.prepare_optimizer_params(
                     unet=self.train_config.train_unet,
                     text_encoder=self.train_config.train_text_encoder,
-                    text_encoder_lr=self.train_config.lr,
-                    unet_lr=self.train_config.lr,
+                    text_encoder_lr=self.train_config.text_encoder_lr,
+                    unet_lr=self.train_config.unet_lr,
                     default_lr=self.train_config.lr,
                     refiner=self.train_config.train_refiner and self.sd.refiner_unet is not None,
                     refiner_lr=self.train_config.refiner_lr,
