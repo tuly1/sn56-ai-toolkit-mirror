@@ -19,18 +19,36 @@ except ModuleNotFoundError:
     sys.modules["optimum.quanto"] = quanto_module
 
 from toolkit.ema import (
+    EMA_RESUME_TRANSACTION_FILENAME,
     EMA_STATE_FORMAT_VERSION,
     ExponentialMovingAverage,
+    invalidate_ema_resume_transaction,
     load_ema_state,
     resumable_ema_enabled,
+    save_ema_resume_transaction,
     save_ema_state,
+    validate_ema_resume_transaction,
 )
 
 
 def test_resumable_ema_sidecar_is_strictly_opt_in():
-    assert resumable_ema_enabled(types.SimpleNamespace(sn56_strict_krea_fields=True))
+    assert resumable_ema_enabled(
+        types.SimpleNamespace(
+            sn56_strict_krea_fields=True,
+            ema_config=types.SimpleNamespace(use_ema=True),
+        )
+    )
     assert not resumable_ema_enabled(
-        types.SimpleNamespace(sn56_strict_krea_fields=False)
+        types.SimpleNamespace(
+            sn56_strict_krea_fields=False,
+            ema_config=types.SimpleNamespace(use_ema=True),
+        )
+    )
+    assert not resumable_ema_enabled(
+        types.SimpleNamespace(
+            sn56_strict_krea_fields=True,
+            ema_config=types.SimpleNamespace(use_ema=False),
+        )
     )
     assert not resumable_ema_enabled(types.SimpleNamespace())
 
@@ -108,3 +126,119 @@ def test_ema_resume_rejects_unknown_format_before_mutation(tmp_path: Path):
 
     assert ema.decay == 0.8
     torch.testing.assert_close(ema.shadow_params[0], original_shadow)
+
+
+def _write_resume_generation(tmp_path: Path, *, step: int = 25):
+    checkpoint_path = tmp_path / "model_000000025.safetensors"
+    optimizer_path = tmp_path / "optimizer.pt"
+    ema_path = tmp_path / "ema.pt"
+    transaction_path = tmp_path / EMA_RESUME_TRANSACTION_FILENAME
+    checkpoint_path.write_bytes(b"checkpoint-generation-25")
+    optimizer_path.write_bytes(b"optimizer-generation-25")
+    ema_path.write_bytes(b"ema-generation-25")
+    save_ema_resume_transaction(
+        checkpoint_path=str(checkpoint_path),
+        optimizer_path=str(optimizer_path),
+        ema_path=str(ema_path),
+        transaction_path=str(transaction_path),
+        step=step,
+    )
+    return checkpoint_path, optimizer_path, ema_path, transaction_path
+
+
+def test_ema_resume_transaction_round_trip(tmp_path: Path):
+    checkpoint_path, optimizer_path, ema_path, transaction_path = (
+        _write_resume_generation(tmp_path)
+    )
+
+    document = validate_ema_resume_transaction(
+        checkpoint_path=str(checkpoint_path),
+        optimizer_path=str(optimizer_path),
+        ema_path=str(ema_path),
+        transaction_path=str(transaction_path),
+        expected_step=25,
+    )
+
+    assert document["step"] == 25
+    assert set(document["components"]) == {"checkpoint", "optimizer", "ema"}
+    assert not (tmp_path / f"{EMA_RESUME_TRANSACTION_FILENAME}.tmp").exists()
+
+
+@pytest.mark.parametrize("mutated_component", ["checkpoint", "optimizer", "ema"])
+def test_ema_resume_transaction_rejects_interrupted_overwrite(
+    tmp_path: Path, mutated_component: str
+):
+    checkpoint_path, optimizer_path, ema_path, transaction_path = (
+        _write_resume_generation(tmp_path)
+    )
+    component_paths = {
+        "checkpoint": checkpoint_path,
+        "optimizer": optimizer_path,
+        "ema": ema_path,
+    }
+    component_paths[mutated_component].write_bytes(b"new-uncommitted-generation")
+
+    with pytest.raises(ValueError, match=f"{mutated_component} digest mismatch"):
+        validate_ema_resume_transaction(
+            checkpoint_path=str(checkpoint_path),
+            optimizer_path=str(optimizer_path),
+            ema_path=str(ema_path),
+            transaction_path=str(transaction_path),
+            expected_step=25,
+        )
+
+
+def test_ema_resume_transaction_is_invalidated_before_overwrite(tmp_path: Path):
+    *_, transaction_path = _write_resume_generation(tmp_path)
+
+    invalidate_ema_resume_transaction(str(transaction_path))
+
+    assert not transaction_path.exists()
+    invalidate_ema_resume_transaction(str(transaction_path))
+
+
+def test_ema_resume_transaction_rejects_wrong_checkpoint_step(tmp_path: Path):
+    checkpoint_path, optimizer_path, ema_path, transaction_path = (
+        _write_resume_generation(tmp_path)
+    )
+
+    with pytest.raises(ValueError, match="does not match checkpoint step"):
+        validate_ema_resume_transaction(
+            checkpoint_path=str(checkpoint_path),
+            optimizer_path=str(optimizer_path),
+            ema_path=str(ema_path),
+            transaction_path=str(transaction_path),
+            expected_step=26,
+        )
+
+
+def test_ema_resume_transaction_rejects_missing_commit_marker(tmp_path: Path):
+    checkpoint_path, optimizer_path, ema_path, transaction_path = (
+        _write_resume_generation(tmp_path)
+    )
+    transaction_path.unlink()
+
+    with pytest.raises(FileNotFoundError):
+        validate_ema_resume_transaction(
+            checkpoint_path=str(checkpoint_path),
+            optimizer_path=str(optimizer_path),
+            ema_path=str(ema_path),
+            transaction_path=str(transaction_path),
+            expected_step=25,
+        )
+
+
+def test_ema_resume_transaction_rejects_corrupt_commit_marker(tmp_path: Path):
+    checkpoint_path, optimizer_path, ema_path, transaction_path = (
+        _write_resume_generation(tmp_path)
+    )
+    transaction_path.write_text("not-json", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        validate_ema_resume_transaction(
+            checkpoint_path=str(checkpoint_path),
+            optimizer_path=str(optimizer_path),
+            ema_path=str(ema_path),
+            transaction_path=str(transaction_path),
+            expected_step=25,
+        )

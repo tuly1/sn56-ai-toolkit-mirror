@@ -356,6 +356,9 @@ class TrainConfig:
     def __init__(self, **kwargs):
         validate_strict_krea_train_fields(kwargs)
         self.sn56_strict_krea_fields = kwargs.get('sn56_strict_krea_fields', False)
+        self.sn56_krea_comfy_text_encoder_export = kwargs.get(
+            'sn56_krea_comfy_text_encoder_export', False
+        )
         self.noise_scheduler = kwargs.get('noise_scheduler', 'ddpm')
         self.content_or_style: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.content_or_style_reg: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')

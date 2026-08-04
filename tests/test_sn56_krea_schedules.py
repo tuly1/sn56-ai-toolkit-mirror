@@ -261,6 +261,7 @@ def test_strict_krea_train_field_allowlist_is_exact():
         "multires_noise_discount",
         "noise_offset",
         "sn56_strict_krea_fields",
+        "sn56_krea_comfy_text_encoder_export",
     }
 
 

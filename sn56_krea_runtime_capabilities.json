@@ -10,7 +10,7 @@
     "multires_noise": true,
     "ungated_differential_guidance": true,
     "ema_checkpoint_resume": true,
-    "strict_unknown_field_rejection": true
+    "strict_unknown_train_field_rejection": true
   },
   "evidence": {
     "qwen3vl_text_encoder_lora": "testing/test_krea_te_lora_contract.py",
@@ -20,6 +20,6 @@
     "multires_noise": "testing/test_week6_training_semantics.py",
     "ungated_differential_guidance": "testing/test_week6_training_semantics.py",
     "ema_checkpoint_resume": "testing/test_ema_resume_state.py",
-    "strict_unknown_field_rejection": "tests/test_sn56_krea_schedules.py"
+    "strict_unknown_train_field_rejection": "tests/test_sn56_krea_schedules.py"
   }
 }

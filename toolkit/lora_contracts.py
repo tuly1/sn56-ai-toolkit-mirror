@@ -15,6 +15,50 @@ from typing import Any
 DEFAULT_TEXT_ENCODER_TARGET_MODULES = ("CLIPAttention", "CLIPMLP")
 PIXART_TEXT_ENCODER_TARGET_MODULES = ("T5EncoderModel",)
 KREA2_TEXT_ENCODER_TARGET_MODULES = ("Qwen3VLTextModel",)
+KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX = "lora_te.model.language_model."
+KREA2_COMFY_TEXT_ENCODER_LORA_PREFIX = (
+    "text_encoders.qwen3vl_4b.transformer.model."
+)
+
+
+def convert_krea2_text_encoder_lora_for_comfy(
+    state_dict: dict, *, enabled: bool
+) -> dict:
+    """Optionally export Krea TE LoRAs under the pinned Comfy keyspace.
+
+    The public leader artifact uses ai-toolkit's native
+    ``lora_te.model.language_model`` prefix. Preserve it by default so the
+    positive-control arm stays exact. This explicit opt-in creates a separate
+    evaluator-effective arm instead of silently changing the reference recipe.
+    """
+
+    if not enabled:
+        return state_dict
+    converted = {}
+    for key, value in state_dict.items():
+        if key.startswith(KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX):
+            key = KREA2_COMFY_TEXT_ENCODER_LORA_PREFIX + key.removeprefix(
+                KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX
+            )
+        if key in converted:
+            raise ValueError(f"Krea LoRA export key collision: {key}")
+        converted[key] = value
+    return converted
+
+
+def convert_krea2_text_encoder_lora_from_comfy(state_dict: dict) -> dict:
+    """Map an evaluator-effective Krea TE LoRA back to ai-toolkit keys."""
+
+    converted = {}
+    for key, value in state_dict.items():
+        if key.startswith(KREA2_COMFY_TEXT_ENCODER_LORA_PREFIX):
+            key = KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX + key.removeprefix(
+                KREA2_COMFY_TEXT_ENCODER_LORA_PREFIX
+            )
+        if key in converted:
+            raise ValueError(f"Krea LoRA load key collision: {key}")
+        converted[key] = value
+    return converted
 
 
 def strict_text_encoder_targets(

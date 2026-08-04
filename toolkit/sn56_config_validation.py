@@ -45,6 +45,7 @@ STRICT_KREA_TRAIN_FIELDS = frozenset(
         "multires_noise_discount",
         "noise_offset",
         "sn56_strict_krea_fields",
+        "sn56_krea_comfy_text_encoder_export",
     }
 )
 
@@ -72,6 +73,10 @@ def validate_strict_krea_train_fields(kwargs: Mapping[str, Any]) -> None:
         raise ValueError("sn56_strict_krea_fields must be a boolean")
     if not strict:
         return
+
+    comfy_te_export = kwargs.get("sn56_krea_comfy_text_encoder_export", False)
+    if not isinstance(comfy_te_export, bool):
+        raise ValueError("sn56_krea_comfy_text_encoder_export must be a boolean")
 
     unknown_fields = sorted(set(kwargs) - STRICT_KREA_TRAIN_FIELDS)
     if unknown_fields:

@@ -19,8 +19,12 @@ encode_krea_prompt = _TEXT_ENCODER_MODULE.encode_krea_prompt
 
 from toolkit.lora_contracts import (
     DEFAULT_TEXT_ENCODER_TARGET_MODULES,
+    KREA2_COMFY_TEXT_ENCODER_LORA_PREFIX,
+    KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX,
     KREA2_TEXT_ENCODER_TARGET_MODULES,
     PIXART_TEXT_ENCODER_TARGET_MODULES,
+    convert_krea2_text_encoder_lora_for_comfy,
+    convert_krea2_text_encoder_lora_from_comfy,
     lora_optimizer_lr_kwargs,
     require_explicit_text_encoder_loras,
     resolve_text_encoder_target_modules,
@@ -29,6 +33,77 @@ from toolkit.lora_contracts import (
 
 
 class KreaTextEncoderLoraContractTests(unittest.TestCase):
+    def test_public_leader_text_encoder_export_is_preserved_by_default(self):
+        key = (
+            KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX
+            + "layers.0.self_attn.q_proj.lora_A.weight"
+        )
+        state = {key: torch.ones(1)}
+
+        converted = convert_krea2_text_encoder_lora_for_comfy(
+            state, enabled=False
+        )
+
+        self.assertIs(converted, state)
+        self.assertIn(key, converted)
+
+    def test_explicit_comfy_text_encoder_export_round_trips(self):
+        suffix = "layers.0.self_attn.q_proj.lora_A.weight"
+        internal_key = KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX + suffix
+        comfy_key = KREA2_COMFY_TEXT_ENCODER_LORA_PREFIX + suffix
+        state = {
+            internal_key: torch.ones(1),
+            "diffusion_model.blocks.0.lora_A.weight": torch.zeros(1),
+        }
+
+        exported = convert_krea2_text_encoder_lora_for_comfy(
+            state, enabled=True
+        )
+        restored = convert_krea2_text_encoder_lora_from_comfy(exported)
+
+        self.assertNotIn(internal_key, exported)
+        self.assertIn(comfy_key, exported)
+        self.assertEqual(set(restored), set(state))
+
+    def test_all_qwen_projection_tensors_match_pinned_comfy_generic_map(self):
+        projections = (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        )
+        internal = {}
+        comfy_model_keys = set()
+        for layer in range(36):
+            for projection in projections:
+                suffix = f"layers.{layer}.{projection}"
+                internal[
+                    KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX
+                    + suffix
+                    + ".lora_A.weight"
+                ] = torch.ones(1)
+                internal[
+                    KREA2_INTERNAL_TEXT_ENCODER_LORA_PREFIX
+                    + suffix
+                    + ".lora_B.weight"
+                ] = torch.ones(1)
+                # model_lora_keys_clip at pinned Comfy 091b70ed maps each
+                # Krea wrapper state key to this generic adapter prefix.
+                comfy_model_keys.add(KREA2_COMFY_TEXT_ENCODER_LORA_PREFIX + suffix)
+
+        exported = convert_krea2_text_encoder_lora_for_comfy(
+            internal, enabled=True
+        )
+        adapter_prefixes = {
+            key.rsplit(".lora_", 1)[0] for key in exported
+        }
+
+        self.assertEqual(len(exported), 504)
+        self.assertEqual(adapter_prefixes, comfy_model_keys)
+
     def test_krea_override_resolves_qwen_text_model_only(self):
         self.assertEqual(
             resolve_text_encoder_target_modules(

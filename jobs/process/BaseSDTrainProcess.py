@@ -28,10 +28,14 @@ from toolkit.custom_adapter import CustomAdapter
 from toolkit.data_loader import get_dataloader_from_datasets, trigger_dataloader_setup_epoch
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO
 from toolkit.ema import (
+    EMA_RESUME_TRANSACTION_FILENAME,
     ExponentialMovingAverage,
+    invalidate_ema_resume_transaction,
     load_ema_state,
     resumable_ema_enabled,
+    save_ema_resume_transaction,
     save_ema_state,
+    validate_ema_resume_transaction,
 )
 from toolkit.embedding import Embedding
 from toolkit.image_utils import show_tensors, show_latents, reduce_contrast
@@ -105,6 +109,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.start_step = 0
         self.epoch_num = 0
         self.last_save_step = 0
+        self._sn56_resume_checkpoint_path = None
         # start at 1 so we can do a sample at the start
         self.grad_accumulation_step = 1
         # if true, then we do not do an optimizer step. We are accumulating gradients
@@ -510,6 +515,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if not os.path.exists(self.save_root):
             os.makedirs(self.save_root, exist_ok=True)
 
+        strict_ema_resume = self.ema is not None and resumable_ema_enabled(
+            self.train_config
+        )
+        ema_transaction_path = os.path.join(
+            self.save_root, EMA_RESUME_TRANSACTION_FILENAME
+        )
+        if strict_ema_resume:
+            # The transaction JSON is the commit marker. Remove it before any
+            # checkpoint or fixed-name sidecar can be replaced so an
+            # interrupted save cannot pair files from different generations.
+            invalidate_ema_resume_transaction(ema_transaction_path)
+
         step_num = ''
         if step is not None:
             self.last_save_step = step
@@ -673,6 +690,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     get_torch_dtype(self.save_config.dtype)
                 )
 
+        checkpoint_file_path = file_path
+
         # save learnable params as json if we have thim
         if self.snr_gos:
             json_data = {
@@ -685,14 +704,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
             with open(path_to_save, 'w') as f:
                 json.dump(json_data, f, indent=4)
         
-        print_acc(f"Saved checkpoint to {file_path}")
+        print_acc(f"Saved checkpoint to {checkpoint_file_path}")
 
         # save optimizer
         optimizer_state_saved = False
+        optimizer_state_file_path = os.path.join(self.save_root, 'optimizer.pt')
         if self.optimizer is not None:
             try:
                 filename = f'optimizer.pt'
-                file_path = os.path.join(self.save_root, filename)
+                file_path = optimizer_state_file_path
                 try:
                     state_dict = unwrap_model(self.optimizer).state_dict()
                 except Exception as e:
@@ -709,14 +729,25 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         if self.ema is not None:
             self.ema.train()
-            if optimizer_state_saved and resumable_ema_enabled(self.train_config):
+            if optimizer_state_saved and strict_ema_resume:
                 ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
                 try:
                     save_ema_state(self.ema, ema_state_file_path)
                     print_acc(f"Saved EMA state to {ema_state_file_path}")
+                    save_ema_resume_transaction(
+                        checkpoint_path=checkpoint_file_path,
+                        optimizer_path=optimizer_state_file_path,
+                        ema_path=ema_state_file_path,
+                        transaction_path=ema_transaction_path,
+                        step=self.step_num,
+                    )
+                    print_acc(
+                        "Committed EMA resume generation to "
+                        f"{ema_transaction_path}"
+                    )
                 except Exception as e:
                     print_acc(e)
-                    print_acc("Could not save EMA state")
+                    print_acc("Could not commit EMA resume generation")
         flush()
 
     # Called before the model is loaded
@@ -1645,6 +1676,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
             custom_pipeline=self.custom_pipeline,
             noise_scheduler=sampler,
         )
+        self.sd.sn56_krea_comfy_text_encoder_export = bool(
+            self.train_config.sn56_strict_krea_fields
+            and self.train_config.sn56_krea_comfy_text_encoder_export
+        )
         
         self.hook_after_sd_init_before_load()
         # run base sd process run
@@ -1902,6 +1937,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     print_acc(f"#### IMPORTANT RESUMING FROM {latest_save_path} ####")
                     print_acc(f"Loading from {latest_save_path}")
                     extra_weights = self.load_weights(latest_save_path)
+                    self._sn56_resume_checkpoint_path = latest_save_path
                     self.network.multiplier = 1.0
                 
                 if self.network_config.layer_offloading:
@@ -2033,6 +2069,28 @@ class BaseSDTrainProcess(BaseTrainProcess):
         optimizer_state_loaded = False
         optimizer_state_filename = f'optimizer.pt'
         optimizer_state_file_path = os.path.join(self.save_root, optimizer_state_filename)
+        strict_ema_resume = resumable_ema_enabled(self.train_config)
+        ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
+        ema_transaction_path = os.path.join(
+            self.save_root, EMA_RESUME_TRANSACTION_FILENAME
+        )
+        ema_transaction_valid = False
+        if strict_ema_resume and os.path.exists(optimizer_state_file_path):
+            try:
+                validate_ema_resume_transaction(
+                    checkpoint_path=self._sn56_resume_checkpoint_path,
+                    optimizer_path=optimizer_state_file_path,
+                    ema_path=ema_state_file_path,
+                    transaction_path=ema_transaction_path,
+                    expected_step=self.step_num,
+                )
+                ema_transaction_valid = True
+            except Exception as error:
+                print_acc(
+                    "Strict EMA resume generation is incomplete or mismatched; "
+                    "starting fresh from checkpoint weights without optimizer/EMA state"
+                )
+                print_acc(error)
         if os.path.exists(optimizer_state_file_path):
             # try to load
             # previous param groups
@@ -2042,6 +2100,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 previous_lrs.append(group['lr'])
 
             load_optimizer = True
+            if strict_ema_resume and not ema_transaction_valid:
+                load_optimizer = False
             if self.network is not None:
                 if self.network.did_change_weights:
                     # do not load optimizer if the network changed, it will result in
@@ -2075,20 +2135,19 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if (
             self.ema is not None
             and optimizer_state_loaded
-            and resumable_ema_enabled(self.train_config)
+            and strict_ema_resume
         ):
-            ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
-            if os.path.exists(ema_state_file_path):
-                try:
-                    print_acc(f"Loading EMA state from {ema_state_file_path}")
-                    load_ema_state(self.ema, ema_state_file_path)
-                    print_acc(f"Loaded EMA state from {ema_state_file_path}")
-                except Exception as e:
-                    # A failed load may have partially mutated the object. Start
-                    # fresh rather than resuming a mixed EMA state.
-                    print_acc(f"Failed to load EMA state from {ema_state_file_path}")
-                    print_acc(e)
-                    self.setup_ema()
+            try:
+                print_acc(f"Loading EMA state from {ema_state_file_path}")
+                load_ema_state(self.ema, ema_state_file_path)
+                print_acc(f"Loaded EMA state from {ema_state_file_path}")
+            except Exception as error:
+                # The optimizer has already mutated in-memory state. A
+                # generation that passed byte validation but cannot restore
+                # topology must abort rather than continue with mixed state.
+                raise RuntimeError(
+                    "Validated strict EMA resume generation could not be loaded"
+                ) from error
 
         lr_scheduler_params = self.train_config.lr_scheduler_params
 

@@ -13,7 +13,7 @@ REQUIRED = {
     "multires_noise",
     "ungated_differential_guidance",
     "ema_checkpoint_resume",
-    "strict_unknown_field_rejection",
+    "strict_unknown_train_field_rejection",
 }
 
 
