@@ -8,6 +8,7 @@ import torch
 from toolkit.training_semantics import (
     MAX_MULTIRES_NOISE_ITERATIONS,
     apply_differential_guidance,
+    balanced_timestep_randint_bounds,
     differential_guidance_is_active,
     pyramid_noise_like,
     resolve_multires_noise_config,
@@ -16,6 +17,27 @@ from toolkit.training_semantics import (
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_krea_eval_sigma_randint_includes_last_index_without_changing_legacy():
+    assert balanced_timestep_randint_bounds(
+        min_noise_steps=0,
+        max_noise_steps=999,
+        noise_scheduler="flowmatch",
+        timestep_type="krea2_eval_sigmas",
+    ) == (0, 1000)
+    assert balanced_timestep_randint_bounds(
+        min_noise_steps=0,
+        max_noise_steps=999,
+        noise_scheduler="flowmatch",
+        timestep_type="linear",
+    ) == (0, 999)
+    assert balanced_timestep_randint_bounds(
+        min_noise_steps=0,
+        max_noise_steps=999,
+        noise_scheduler="ddpm",
+        timestep_type="sigmoid",
+    ) == (1, 998)
 
 
 def _attribute_name(node):

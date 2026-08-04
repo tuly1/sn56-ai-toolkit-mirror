@@ -17,6 +17,7 @@ from toolkit.sn56_config_validation import (
     STRICT_KREA_TRAIN_FIELDS,
     validate_strict_krea_train_fields,
 )
+from toolkit.training_semantics import balanced_timestep_randint_bounds
 
 
 def test_krea2_eval_sigmas_are_bound_to_pinned_evaluator_contract():
@@ -68,6 +69,27 @@ def test_krea2_eval_sigmas_expand_deterministically_over_training_grid():
     )
     assert selected_sigmas.shape == (2, 1, 1, 1)
     assert torch.equal(selected_sigmas.flatten(), scheduler.sigmas[:2])
+
+
+def test_krea2_eval_sigma_sampling_bounds_keep_all_levels_equally_reachable():
+    scheduler = CustomFlowMatchEulerDiscreteScheduler()
+    scheduler.set_train_timesteps(
+        1000, device="cpu", timestep_type="krea2_eval_sigmas"
+    )
+    low, high = balanced_timestep_randint_bounds(
+        min_noise_steps=0,
+        max_noise_steps=999,
+        noise_scheduler="flowmatch",
+        timestep_type="krea2_eval_sigmas",
+    )
+
+    reachable_indices = torch.arange(low, high)
+    _, counts = torch.unique(
+        scheduler.timesteps[reachable_indices], return_counts=True
+    )
+
+    assert reachable_indices[-1].item() == 999
+    assert torch.equal(counts, torch.full_like(counts, 40))
 
 
 def test_krea2_eval_sigma_allocation_is_balanced_when_grid_is_not_divisible():

@@ -16,6 +16,30 @@ import torch.nn.functional as F
 MAX_MULTIRES_NOISE_ITERATIONS = 64
 
 
+def balanced_timestep_randint_bounds(
+    *,
+    min_noise_steps: int,
+    max_noise_steps: int,
+    noise_scheduler: str,
+    timestep_type: str,
+) -> Tuple[int, int]:
+    """Return ``torch.randint`` bounds while preserving legacy schedules.
+
+    ``torch.randint`` excludes its upper bound. The evaluator-aligned Krea
+    schedule needs every index from ``min_noise_steps`` through
+    ``max_noise_steps`` so all 25 repeated sigma levels have equal support.
+    Other scheduler/timestep combinations retain ai-toolkit's historical
+    endpoint exclusions.
+    """
+
+    if noise_scheduler == "flowmatch":
+        upper_bound = max_noise_steps
+        if timestep_type == "krea2_eval_sigmas":
+            upper_bound += 1
+        return min_noise_steps, upper_bound
+    return min_noise_steps + 1, max_noise_steps - 1
+
+
 def validate_multires_noise_config(iterations: int, discount: float) -> Tuple[int, float]:
     """Validate and normalize the multi-resolution noise configuration.
 

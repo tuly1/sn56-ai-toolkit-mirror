@@ -30,12 +30,12 @@ from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatc
 from toolkit.ema import (
     EMA_RESUME_TRANSACTION_FILENAME,
     ExponentialMovingAverage,
+    component_consistent_ema_recovery_enabled,
     invalidate_ema_resume_transaction,
     load_ema_state,
-    resumable_ema_enabled,
+    require_component_consistent_ema_recovery,
     save_ema_resume_transaction,
     save_ema_state,
-    validate_ema_resume_transaction,
 )
 from toolkit.embedding import Embedding
 from toolkit.image_utils import show_tensors, show_latents, reduce_contrast
@@ -84,7 +84,10 @@ import diffusers
 import hashlib
 
 from toolkit.util.blended_blur_noise import get_blended_blur_noise
-from toolkit.training_semantics import pyramid_noise_like
+from toolkit.training_semantics import (
+    balanced_timestep_randint_bounds,
+    pyramid_noise_like,
+)
 from toolkit.util.get_model import get_model_class
 from toolkit.basic import flush
 
@@ -515,13 +518,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if not os.path.exists(self.save_root):
             os.makedirs(self.save_root, exist_ok=True)
 
-        strict_ema_resume = self.ema is not None and resumable_ema_enabled(
-            self.train_config
+        component_consistent_recovery = (
+            self.ema is not None
+            and component_consistent_ema_recovery_enabled(self.train_config)
         )
         ema_transaction_path = os.path.join(
             self.save_root, EMA_RESUME_TRANSACTION_FILENAME
         )
-        if strict_ema_resume:
+        if component_consistent_recovery:
             # The transaction JSON is the commit marker. Remove it before any
             # checkpoint or fixed-name sidecar can be replaced so an
             # interrupted save cannot pair files from different generations.
@@ -729,7 +733,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         if self.ema is not None:
             self.ema.train()
-            if optimizer_state_saved and strict_ema_resume:
+            if optimizer_state_saved and component_consistent_recovery:
                 ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
                 try:
                     save_ema_state(self.ema, ema_state_file_path)
@@ -742,12 +746,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         step=self.step_num,
                     )
                     print_acc(
-                        "Committed EMA resume generation to "
+                        "Committed component-consistent EMA/optimizer generation to "
                         f"{ema_transaction_path}"
                     )
                 except Exception as e:
                     print_acc(e)
-                    print_acc("Could not commit EMA resume generation")
+                    print_acc(
+                        "Could not commit component-consistent EMA/optimizer generation"
+                    )
         flush()
 
     # Called before the model is loaded
@@ -1336,12 +1342,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         timestep_indices = torch.ones((batch_size,), device=self.device_torch) * min_noise_steps
                     else:
                         # todo, some schedulers use indices, otheres use timesteps. Not sure what to do here
-                        min_idx = min_noise_steps + 1
-                        max_idx = max_noise_steps - 1
-                        if self.train_config.noise_scheduler == 'flowmatch':
-                            # flowmatch uses indices, so we need to use indices
-                            min_idx = min_noise_steps
-                            max_idx = max_noise_steps
+                        min_idx, max_idx = balanced_timestep_randint_bounds(
+                            min_noise_steps=min_noise_steps,
+                            max_noise_steps=max_noise_steps,
+                            noise_scheduler=self.train_config.noise_scheduler,
+                            timestep_type=self.train_config.timestep_type,
+                        )
                         timestep_indices = torch.randint(
                             min_idx,
                             max_idx,
@@ -1937,7 +1943,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     print_acc(f"#### IMPORTANT RESUMING FROM {latest_save_path} ####")
                     print_acc(f"Loading from {latest_save_path}")
                     extra_weights = self.load_weights(latest_save_path)
-                    self._sn56_resume_checkpoint_path = latest_save_path
+                    pretrained_lora_path = self.network_config.pretrained_lora_path
+                    is_pretrained_bootstrap = (
+                        pretrained_lora_path is not None
+                        and os.path.realpath(latest_save_path)
+                        == os.path.realpath(pretrained_lora_path)
+                    )
+                    if not is_pretrained_bootstrap:
+                        self._sn56_resume_checkpoint_path = latest_save_path
                     self.network.multiplier = 1.0
                 
                 if self.network_config.layer_offloading:
@@ -2069,28 +2082,33 @@ class BaseSDTrainProcess(BaseTrainProcess):
         optimizer_state_loaded = False
         optimizer_state_filename = f'optimizer.pt'
         optimizer_state_file_path = os.path.join(self.save_root, optimizer_state_filename)
-        strict_ema_resume = resumable_ema_enabled(self.train_config)
+        component_consistent_recovery = component_consistent_ema_recovery_enabled(
+            self.train_config
+        )
         ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
         ema_transaction_path = os.path.join(
             self.save_root, EMA_RESUME_TRANSACTION_FILENAME
         )
-        ema_transaction_valid = False
-        if strict_ema_resume and os.path.exists(optimizer_state_file_path):
-            try:
-                validate_ema_resume_transaction(
-                    checkpoint_path=self._sn56_resume_checkpoint_path,
-                    optimizer_path=optimizer_state_file_path,
-                    ema_path=ema_state_file_path,
-                    transaction_path=ema_transaction_path,
-                    expected_step=self.step_num,
-                )
-                ema_transaction_valid = True
-            except Exception as error:
-                print_acc(
-                    "Strict EMA resume generation is incomplete or mismatched; "
-                    "starting fresh from checkpoint weights without optimizer/EMA state"
-                )
-                print_acc(error)
+        recovery_sidecars_present = any(
+            os.path.exists(path)
+            for path in (
+                optimizer_state_file_path,
+                ema_state_file_path,
+                ema_transaction_path,
+            )
+        )
+        component_consistent_recovery_attempt = component_consistent_recovery and (
+            self._sn56_resume_checkpoint_path is not None
+            or recovery_sidecars_present
+        )
+        if component_consistent_recovery_attempt:
+            require_component_consistent_ema_recovery(
+                checkpoint_path=self._sn56_resume_checkpoint_path,
+                optimizer_path=optimizer_state_file_path,
+                ema_path=ema_state_file_path,
+                transaction_path=ema_transaction_path,
+                expected_step=self.step_num,
+            )
         if os.path.exists(optimizer_state_file_path):
             # try to load
             # previous param groups
@@ -2100,12 +2118,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 previous_lrs.append(group['lr'])
 
             load_optimizer = True
-            if strict_ema_resume and not ema_transaction_valid:
-                load_optimizer = False
             if self.network is not None:
                 if self.network.did_change_weights:
                     # do not load optimizer if the network changed, it will result in
                     # a double state that will oom.
+                    if component_consistent_recovery_attempt:
+                        raise RuntimeError(
+                            "Component-consistent EMA/optimizer recovery cannot "
+                            "continue after network weights changed shape"
+                        )
                     load_optimizer = False
 
             if load_optimizer:
@@ -2117,6 +2138,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     optimizer_state_loaded = True
                     flush()
                 except Exception as e:
+                    if component_consistent_recovery_attempt:
+                        raise RuntimeError(
+                            "Component-consistent EMA/optimizer recovery could "
+                            "not load the committed optimizer state"
+                        ) from e
                     print_acc(f"Failed to load optimizer state from {optimizer_state_file_path}")
                     print_acc(e)
 
@@ -2135,7 +2161,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if (
             self.ema is not None
             and optimizer_state_loaded
-            and strict_ema_resume
+            and component_consistent_recovery_attempt
         ):
             try:
                 print_acc(f"Loading EMA state from {ema_state_file_path}")
@@ -2146,7 +2172,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # generation that passed byte validation but cannot restore
                 # topology must abort rather than continue with mixed state.
                 raise RuntimeError(
-                    "Validated strict EMA resume generation could not be loaded"
+                    "Validated component-consistent EMA/optimizer recovery "
+                    "generation could not load EMA state"
                 ) from error
 
         lr_scheduler_params = self.train_config.lr_scheduler_params

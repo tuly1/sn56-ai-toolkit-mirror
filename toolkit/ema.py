@@ -355,14 +355,20 @@ EMA_RESUME_TRANSACTION_FORMAT_VERSION = 1
 EMA_RESUME_TRANSACTION_FILENAME = "ema_resume_transaction.json"
 
 
-def resumable_ema_enabled(train_config) -> bool:
-    """Keep EMA sidecars dormant outside the owned strict Krea contract."""
+def component_consistent_ema_recovery_enabled(train_config) -> bool:
+    """Enable component-consistent EMA/optimizer recovery for strict Krea."""
 
     ema_config = getattr(train_config, "ema_config", None)
     return bool(
         getattr(train_config, "sn56_strict_krea_fields", False)
         and getattr(ema_config, "use_ema", False)
     )
+
+
+def resumable_ema_enabled(train_config) -> bool:
+    """Backward-compatible alias for the strict Krea recovery predicate."""
+
+    return component_consistent_ema_recovery_enabled(train_config)
 
 
 def _sha256_file(file_path: str) -> str:
@@ -426,7 +432,7 @@ def save_ema_resume_transaction(
 
 def validate_ema_resume_transaction(
     *,
-    checkpoint_path: str,
+    checkpoint_path: Optional[str],
     optimizer_path: str,
     ema_path: str,
     transaction_path: str,
@@ -479,22 +485,49 @@ def validate_ema_resume_transaction(
     return document
 
 
+def require_component_consistent_ema_recovery(
+    *,
+    checkpoint_path: Optional[str],
+    optimizer_path: str,
+    ema_path: str,
+    transaction_path: str,
+    expected_step: Optional[int] = None,
+) -> dict:
+    """Fail closed unless every recovery component is one committed generation."""
+
+    try:
+        return validate_ema_resume_transaction(
+            checkpoint_path=checkpoint_path,
+            optimizer_path=optimizer_path,
+            ema_path=ema_path,
+            transaction_path=transaction_path,
+            expected_step=expected_step,
+        )
+    except Exception as error:
+        raise RuntimeError(
+            "Component-consistent EMA/optimizer recovery is unavailable: "
+            "checkpoint, optimizer, EMA state, and transaction marker must "
+            "form one complete generation"
+        ) from error
+
+
 def save_ema_state(ema: ExponentialMovingAverage, file_path: str) -> None:
-    """Atomically persist exact resumable EMA and live-training parameters."""
+    """Persist state for component-consistent EMA/optimizer recovery."""
 
     state = ema.state_dict()
     if state["collected_params"] is None:
         raise RuntimeError(
-            "EMA resume state must be saved after an eval/train checkpoint swap"
+            "Component-consistent EMA/optimizer recovery state must be saved "
+            "after an eval/train checkpoint swap"
         )
-    resumable_state = {
+    recovery_state = {
         "format_version": EMA_STATE_FORMAT_VERSION,
         "decay": state["decay"],
         "num_updates": state["num_updates"],
         "shadow_params": state["shadow_params"],
         # The model checkpoint contains EMA weights.  Keep the pre-swap live
-        # parameters separately so optimizer + EMA resume continues from the
-        # exact training state rather than from the averaged export.
+        # parameters separately so optimizer + EMA recovery uses the live
+        # training parameters rather than the averaged export.
         "training_params": state["collected_params"],
         # Never restore the object in eval mode.  training_params are copied
         # directly into the live parameters during load instead.
@@ -502,7 +535,7 @@ def save_ema_state(ema: ExponentialMovingAverage, file_path: str) -> None:
     }
     temporary_path = f"{file_path}.tmp"
     try:
-        torch.save(resumable_state, temporary_path)
+        torch.save(recovery_state, temporary_path)
         os.replace(temporary_path, file_path)
     finally:
         if os.path.exists(temporary_path):
@@ -530,7 +563,10 @@ def load_ema_state(ema: ExponentialMovingAverage, file_path: str) -> None:
     if missing_keys:
         raise ValueError(f"EMA state is missing keys: {sorted(missing_keys)}")
     if state["collected_params"] is not None:
-        raise ValueError("EMA resume state must not contain transient collected_params")
+        raise ValueError(
+            "Component-consistent EMA/optimizer recovery state must not "
+            "contain transient collected_params"
+        )
 
     shadow_params = state["shadow_params"]
     training_params = state["training_params"]

@@ -22,8 +22,10 @@ from toolkit.ema import (
     EMA_RESUME_TRANSACTION_FILENAME,
     EMA_STATE_FORMAT_VERSION,
     ExponentialMovingAverage,
+    component_consistent_ema_recovery_enabled,
     invalidate_ema_resume_transaction,
     load_ema_state,
+    require_component_consistent_ema_recovery,
     resumable_ema_enabled,
     save_ema_resume_transaction,
     save_ema_state,
@@ -31,26 +33,26 @@ from toolkit.ema import (
 )
 
 
-def test_resumable_ema_sidecar_is_strictly_opt_in():
-    assert resumable_ema_enabled(
-        types.SimpleNamespace(
-            sn56_strict_krea_fields=True,
-            ema_config=types.SimpleNamespace(use_ema=True),
-        )
+def test_component_consistent_ema_recovery_is_strictly_opt_in():
+    strict_config = types.SimpleNamespace(
+        sn56_strict_krea_fields=True,
+        ema_config=types.SimpleNamespace(use_ema=True),
     )
-    assert not resumable_ema_enabled(
+    assert component_consistent_ema_recovery_enabled(strict_config)
+    assert resumable_ema_enabled(strict_config)
+    assert not component_consistent_ema_recovery_enabled(
         types.SimpleNamespace(
             sn56_strict_krea_fields=False,
             ema_config=types.SimpleNamespace(use_ema=True),
         )
     )
-    assert not resumable_ema_enabled(
+    assert not component_consistent_ema_recovery_enabled(
         types.SimpleNamespace(
             sn56_strict_krea_fields=True,
             ema_config=types.SimpleNamespace(use_ema=False),
         )
     )
-    assert not resumable_ema_enabled(types.SimpleNamespace())
+    assert not component_consistent_ema_recovery_enabled(types.SimpleNamespace())
 
 
 def test_ema_state_round_trip_without_transient_eval_parameters(tmp_path: Path):
@@ -60,8 +62,8 @@ def test_ema_state_round_trip_without_transient_eval_parameters(tmp_path: Path):
     ema.update()
     expected_shadow = ema.shadow_params[0].clone()
 
-    # Exercise the same eval/train swap used by checkpoint saving.  The
-    # collected raw weights must not leak into the persisted resume sidecar.
+    # Exercise the same eval/train swap used by checkpoint saving. The
+    # collected raw weights must not leak into the persisted recovery sidecar.
     ema.eval()
     assert ema.collected_params is not None
     ema.train()
@@ -242,3 +244,72 @@ def test_ema_resume_transaction_rejects_corrupt_commit_marker(tmp_path: Path):
             transaction_path=str(transaction_path),
             expected_step=25,
         )
+
+
+@pytest.mark.parametrize(
+    "missing_component", ["checkpoint", "optimizer", "ema", "transaction"]
+)
+def test_component_consistent_recovery_aborts_on_missing_component(
+    tmp_path: Path, missing_component: str
+):
+    checkpoint_path, optimizer_path, ema_path, transaction_path = (
+        _write_resume_generation(tmp_path)
+    )
+    component_paths = {
+        "checkpoint": checkpoint_path,
+        "optimizer": optimizer_path,
+        "ema": ema_path,
+        "transaction": transaction_path,
+    }
+    component_paths[missing_component].unlink()
+
+    with pytest.raises(
+        RuntimeError,
+        match="Component-consistent EMA/optimizer recovery is unavailable",
+    ):
+        require_component_consistent_ema_recovery(
+            checkpoint_path=str(checkpoint_path),
+            optimizer_path=str(optimizer_path),
+            ema_path=str(ema_path),
+            transaction_path=str(transaction_path),
+            expected_step=25,
+        )
+
+
+def test_component_consistent_recovery_aborts_on_digest_mismatch(tmp_path: Path):
+    checkpoint_path, optimizer_path, ema_path, transaction_path = (
+        _write_resume_generation(tmp_path)
+    )
+    optimizer_path.write_bytes(b"mismatched optimizer generation")
+
+    with pytest.raises(RuntimeError) as raised:
+        require_component_consistent_ema_recovery(
+            checkpoint_path=str(checkpoint_path),
+            optimizer_path=str(optimizer_path),
+            ema_path=str(ema_path),
+            transaction_path=str(transaction_path),
+            expected_step=25,
+        )
+
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert "optimizer digest mismatch" in str(raised.value.__cause__)
+
+
+def test_component_consistent_recovery_aborts_on_sidecars_without_checkpoint(
+    tmp_path: Path,
+):
+    _, optimizer_path, ema_path, transaction_path = _write_resume_generation(
+        tmp_path
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        require_component_consistent_ema_recovery(
+            checkpoint_path=None,
+            optimizer_path=str(optimizer_path),
+            ema_path=str(ema_path),
+            transaction_path=str(transaction_path),
+            expected_step=25,
+        )
+
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert "checkpoint path is missing" in str(raised.value.__cause__)
