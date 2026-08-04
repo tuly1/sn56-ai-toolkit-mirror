@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "runtime_contract_id": "sn56-krea-runtime-v1",
+  "base_commit": "99be3d96a2468d3a5228a4eb05ba67e63c586b4e",
+  "capabilities": {
+    "qwen3vl_text_encoder_lora": true,
+    "optimizer_group_lr_split": true,
+    "krea2_eval_sigmas": true,
+    "cosine_by_group": true,
+    "multires_noise": true,
+    "ungated_differential_guidance": true,
+    "ema_checkpoint_resume": true,
+    "strict_unknown_train_field_rejection": true
+  },
+  "evidence": {
+    "qwen3vl_text_encoder_lora": "testing/test_krea_te_lora_contract.py",
+    "optimizer_group_lr_split": "testing/test_krea_te_lora_contract.py",
+    "krea2_eval_sigmas": "tests/test_sn56_krea_schedules.py",
+    "cosine_by_group": "tests/test_sn56_krea_schedules.py",
+    "multires_noise": "testing/test_week6_training_semantics.py",
+    "ungated_differential_guidance": "testing/test_week6_training_semantics.py",
+    "ema_checkpoint_resume": "testing/test_ema_resume_state.py",
+    "strict_unknown_train_field_rejection": "tests/test_sn56_krea_schedules.py"
+  }
+}

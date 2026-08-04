@@ -38,6 +38,11 @@ from toolkit.samplers.custom_flowmatch_sampler import (
 )
 from toolkit.accelerator import unwrap_model
 from toolkit.metadata import get_meta_for_safetensors
+from toolkit.lora_contracts import (
+    KREA2_TEXT_ENCODER_TARGET_MODULES,
+    convert_krea2_text_encoder_lora_for_comfy,
+    convert_krea2_text_encoder_lora_from_comfy,
+)
 from toolkit.util.quantize import quantize, get_qtype, quantize_model
 
 from .src.mmdit import SingleStreamDiT, SingleMMDiTConfig
@@ -140,6 +145,12 @@ class Krea2Model(BaseModel):
         self.is_flow_matching = True
         self.is_transformer = True
         self.target_lora_modules = ["SingleStreamDiT"]
+        # Qwen3VLTextModel owns exactly the language-model projection layers
+        # (q/k/v/o plus gate/up/down) that form Krea's text-encoder adapter.
+        # Declaring the parent class keeps the generic CLIP behavior untouched.
+        self.target_text_encoder_lora_modules = list(
+            KREA2_TEXT_ENCODER_TARGET_MODULES
+        )
 
         self.patch_size = KREA2_MMDIT_CONFIG["patch"]
         self.vae_scale_factor = 8  # Qwen-Image VAE is f8
@@ -462,12 +473,19 @@ class Krea2Model(BaseModel):
         return ["blocks"]
 
     def convert_lora_weights_before_save(self, state_dict):
-        return {
+        converted = {
             k.replace("transformer.", "diffusion_model."): v
             for k, v in state_dict.items()
         }
+        return convert_krea2_text_encoder_lora_for_comfy(
+            converted,
+            enabled=bool(
+                getattr(self, "sn56_krea_comfy_text_encoder_export", False)
+            ),
+        )
 
     def convert_lora_weights_before_load(self, state_dict):
+        state_dict = convert_krea2_text_encoder_lora_from_comfy(state_dict)
         return {
             k.replace("diffusion_model.", "transformer."): v
             for k, v in state_dict.items()

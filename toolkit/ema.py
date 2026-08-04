@@ -2,6 +2,9 @@ from __future__ import division
 from __future__ import unicode_literals
 
 from typing import Iterable, Optional
+import hashlib
+import json
+import os
 import weakref
 import copy
 import contextlib
@@ -345,3 +348,253 @@ class ExponentialMovingAverage:
             with torch.no_grad():
                 self.restore()
                 self._is_train_mode = True
+
+
+EMA_STATE_FORMAT_VERSION = 1
+EMA_RESUME_TRANSACTION_FORMAT_VERSION = 1
+EMA_RESUME_TRANSACTION_FILENAME = "ema_resume_transaction.json"
+
+
+def component_consistent_ema_recovery_enabled(train_config) -> bool:
+    """Enable component-consistent EMA/optimizer recovery for strict Krea."""
+
+    ema_config = getattr(train_config, "ema_config", None)
+    return bool(
+        getattr(train_config, "sn56_strict_krea_fields", False)
+        and getattr(ema_config, "use_ema", False)
+    )
+
+
+def resumable_ema_enabled(train_config) -> bool:
+    """Backward-compatible alias for the strict Krea recovery predicate."""
+
+    return component_consistent_ema_recovery_enabled(train_config)
+
+
+def _sha256_file(file_path: str) -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def invalidate_ema_resume_transaction(file_path: str) -> None:
+    """Remove the commit marker before replacing any resume component."""
+
+    try:
+        os.remove(file_path)
+    except FileNotFoundError:
+        pass
+
+
+def save_ema_resume_transaction(
+    *,
+    checkpoint_path: str,
+    optimizer_path: str,
+    ema_path: str,
+    transaction_path: str,
+    step: int,
+) -> dict:
+    """Commit a generation only after all three resume files are durable."""
+
+    components = {}
+    for name, path in (
+        ("checkpoint", checkpoint_path),
+        ("optimizer", optimizer_path),
+        ("ema", ema_path),
+    ):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"EMA resume {name} is missing: {path}")
+        components[name] = {
+            "filename": os.path.basename(path),
+            "sha256": _sha256_file(path),
+        }
+
+    document = {
+        "format_version": EMA_RESUME_TRANSACTION_FORMAT_VERSION,
+        "step": int(step),
+        "components": components,
+    }
+    temporary_path = f"{transaction_path}.tmp"
+    try:
+        with open(temporary_path, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, sort_keys=True, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, transaction_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+    return document
+
+
+def validate_ema_resume_transaction(
+    *,
+    checkpoint_path: Optional[str],
+    optimizer_path: str,
+    ema_path: str,
+    transaction_path: str,
+    expected_step: Optional[int] = None,
+) -> dict:
+    """Validate that checkpoint, optimizer, and EMA belong to one generation."""
+
+    with open(transaction_path, "r", encoding="utf-8") as handle:
+        document = json.load(handle)
+    if not isinstance(document, dict):
+        raise ValueError("EMA resume transaction must be a dictionary")
+    if document.get("format_version") != EMA_RESUME_TRANSACTION_FORMAT_VERSION:
+        raise ValueError("Unsupported EMA resume transaction format")
+    step = document.get("step")
+    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+        raise ValueError("EMA resume transaction step must be a non-negative integer")
+    if expected_step is not None and step != int(expected_step):
+        raise ValueError(
+            f"EMA resume transaction step {step} does not match checkpoint step "
+            f"{int(expected_step)}"
+        )
+
+    components = document.get("components")
+    if not isinstance(components, dict) or set(components) != {
+        "checkpoint",
+        "optimizer",
+        "ema",
+    }:
+        raise ValueError("EMA resume transaction components are invalid")
+    for name, path in (
+        ("checkpoint", checkpoint_path),
+        ("optimizer", optimizer_path),
+        ("ema", ema_path),
+    ):
+        if not path:
+            raise ValueError(f"EMA resume transaction {name} path is missing")
+        component = components.get(name)
+        if not isinstance(component, dict) or set(component) != {
+            "filename",
+            "sha256",
+        }:
+            raise ValueError(f"EMA resume transaction {name} record is invalid")
+        if component["filename"] != os.path.basename(path):
+            raise ValueError(f"EMA resume transaction {name} filename mismatch")
+        if not os.path.isfile(path):
+            raise ValueError(f"EMA resume transaction {name} file is missing")
+        actual_digest = _sha256_file(path)
+        if component["sha256"] != actual_digest:
+            raise ValueError(f"EMA resume transaction {name} digest mismatch")
+    return document
+
+
+def require_component_consistent_ema_recovery(
+    *,
+    checkpoint_path: Optional[str],
+    optimizer_path: str,
+    ema_path: str,
+    transaction_path: str,
+    expected_step: Optional[int] = None,
+) -> dict:
+    """Fail closed unless every recovery component is one committed generation."""
+
+    try:
+        return validate_ema_resume_transaction(
+            checkpoint_path=checkpoint_path,
+            optimizer_path=optimizer_path,
+            ema_path=ema_path,
+            transaction_path=transaction_path,
+            expected_step=expected_step,
+        )
+    except Exception as error:
+        raise RuntimeError(
+            "Component-consistent EMA/optimizer recovery is unavailable: "
+            "checkpoint, optimizer, EMA state, and transaction marker must "
+            "form one complete generation"
+        ) from error
+
+
+def save_ema_state(ema: ExponentialMovingAverage, file_path: str) -> None:
+    """Persist state for component-consistent EMA/optimizer recovery."""
+
+    state = ema.state_dict()
+    if state["collected_params"] is None:
+        raise RuntimeError(
+            "Component-consistent EMA/optimizer recovery state must be saved "
+            "after an eval/train checkpoint swap"
+        )
+    recovery_state = {
+        "format_version": EMA_STATE_FORMAT_VERSION,
+        "decay": state["decay"],
+        "num_updates": state["num_updates"],
+        "shadow_params": state["shadow_params"],
+        # The model checkpoint contains EMA weights.  Keep the pre-swap live
+        # parameters separately so optimizer + EMA recovery uses the live
+        # training parameters rather than the averaged export.
+        "training_params": state["collected_params"],
+        # Never restore the object in eval mode.  training_params are copied
+        # directly into the live parameters during load instead.
+        "collected_params": None,
+    }
+    temporary_path = f"{file_path}.tmp"
+    try:
+        torch.save(recovery_state, temporary_path)
+        os.replace(temporary_path, file_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def load_ema_state(ema: ExponentialMovingAverage, file_path: str) -> None:
+    """Load an EMA sidecar and validate its on-disk format before mutation."""
+
+    state = torch.load(file_path, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict):
+        raise ValueError("EMA state must be a dictionary")
+    if state.get("format_version") != EMA_STATE_FORMAT_VERSION:
+        raise ValueError(
+            f"Unsupported EMA state format version: {state.get('format_version')}"
+        )
+    required_keys = {
+        "decay",
+        "num_updates",
+        "shadow_params",
+        "training_params",
+        "collected_params",
+    }
+    missing_keys = required_keys.difference(state)
+    if missing_keys:
+        raise ValueError(f"EMA state is missing keys: {sorted(missing_keys)}")
+    if state["collected_params"] is not None:
+        raise ValueError(
+            "Component-consistent EMA/optimizer recovery state must not "
+            "contain transient collected_params"
+        )
+
+    shadow_params = state["shadow_params"]
+    training_params = state["training_params"]
+    live_params = list(ema._get_parameters(None))
+    if not isinstance(shadow_params, list) or not isinstance(training_params, list):
+        raise ValueError("EMA shadow_params and training_params must be lists")
+    if len(shadow_params) != len(live_params) or len(training_params) != len(live_params):
+        raise ValueError(
+            "Tried to load EMA state with the wrong number of parameters."
+        )
+    for shadow_param, training_param, live_param in zip(
+        shadow_params, training_params, live_params
+    ):
+        if not isinstance(shadow_param, torch.Tensor) or not isinstance(training_param, torch.Tensor):
+            raise ValueError("EMA shadow_params and training_params must contain tensors")
+        if shadow_param.shape != live_param.shape or training_param.shape != live_param.shape:
+            raise ValueError("EMA state parameter shapes do not match live parameters")
+
+    ema.load_state_dict(
+        {
+            "decay": state["decay"],
+            "num_updates": state["num_updates"],
+            "shadow_params": shadow_params,
+            "collected_params": None,
+        }
+    )
+    with torch.no_grad():
+        for training_param, live_param in zip(training_params, live_params):
+            live_param.copy_(
+                training_param.to(device=live_param.device, dtype=live_param.dtype)
+            )

@@ -33,6 +33,10 @@ from torchvision import transforms
 from diffusers import EMAModel
 import math
 from toolkit.train_tools import precondition_model_outputs_flow_match
+from toolkit.training_semantics import (
+    apply_differential_guidance,
+    differential_guidance_is_active,
+)
 from toolkit.models.diffusion_feature_extraction import DiffusionFeatureExtractor, load_dfe
 from toolkit.util.losses import wavelet_loss, stepped_loss
 import torch.nn.functional as F
@@ -731,10 +735,17 @@ class SDTrainer(BaseSDTrainProcess):
                 unconditional_target = unconditional_target * alpha
                 target = unconditional_target + guidance_scale * (target - unconditional_target)
 
-            if self.train_config.do_differential_guidance:
-                with torch.no_grad():
-                    guidance_scale = self.train_config.differential_guidance_scale
-                    target = noise_pred + guidance_scale * (target - noise_pred)
+        if differential_guidance_is_active(
+            do_differential_guidance=self.train_config.do_differential_guidance,
+            do_guidance_loss=self.train_config.do_guidance_loss,
+            strict_krea_fields=self.train_config.sn56_strict_krea_fields,
+        ):
+            with torch.no_grad():
+                target = apply_differential_guidance(
+                    target,
+                    noise_pred,
+                    self.train_config.differential_guidance_scale,
+                )
             
         if target is None:
             target = noise

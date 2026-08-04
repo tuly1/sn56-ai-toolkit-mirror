@@ -8,6 +8,8 @@ import torchaudio
 
 from toolkit.audio.album_artwork import add_album_artwork
 from toolkit.prompt_utils import PromptEmbeds
+from toolkit.sn56_config_validation import validate_strict_krea_train_fields
+from toolkit.training_semantics import resolve_multires_noise_config
 from torchao.quantization.quant_primitives import _DTYPE_TO_BIT_WIDTH
 
 ImgExt = Literal['jpg', 'png', 'webp']
@@ -352,6 +354,11 @@ LossTarget = Literal['noise', 'source', 'unaugmented', 'differential_noise']
 
 class TrainConfig:
     def __init__(self, **kwargs):
+        validate_strict_krea_train_fields(kwargs)
+        self.sn56_strict_krea_fields = kwargs.get('sn56_strict_krea_fields', False)
+        self.sn56_krea_comfy_text_encoder_export = kwargs.get(
+            'sn56_krea_comfy_text_encoder_export', False
+        )
         self.noise_scheduler = kwargs.get('noise_scheduler', 'ddpm')
         self.content_or_style: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.content_or_style_reg: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
@@ -386,6 +393,11 @@ class TrainConfig:
         # this should balance the learning rate across all timesteps over time
         self.learnable_snr_gos = kwargs.get('learnable_snr_gos', False)
         self.noise_offset = kwargs.get('noise_offset', 0.0)
+        self.multires_noise_iterations, self.multires_noise_discount = resolve_multires_noise_config(
+            strict_krea_fields=self.sn56_strict_krea_fields,
+            iterations=kwargs.get('multires_noise_iterations', 0),
+            discount=kwargs.get('multires_noise_discount', 0.3),
+        )
         self.skip_first_sample = kwargs.get('skip_first_sample', False)
         self.force_first_sample = kwargs.get('force_first_sample', False)
         self.gradient_checkpointing = kwargs.get('gradient_checkpointing', True)

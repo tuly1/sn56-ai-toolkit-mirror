@@ -27,11 +27,25 @@ from toolkit.clip_vision_adapter import ClipVisionAdapter
 from toolkit.custom_adapter import CustomAdapter
 from toolkit.data_loader import get_dataloader_from_datasets, trigger_dataloader_setup_epoch
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO
-from toolkit.ema import ExponentialMovingAverage
+from toolkit.ema import (
+    EMA_RESUME_TRANSACTION_FILENAME,
+    ExponentialMovingAverage,
+    component_consistent_ema_recovery_enabled,
+    invalidate_ema_resume_transaction,
+    load_ema_state,
+    require_component_consistent_ema_recovery,
+    save_ema_resume_transaction,
+    save_ema_state,
+)
 from toolkit.embedding import Embedding
 from toolkit.image_utils import show_tensors, show_latents, reduce_contrast
 from toolkit.ip_adapter import IPAdapter
 from toolkit.lora_special import LoRASpecialNetwork
+from toolkit.lora_contracts import (
+    lora_optimizer_lr_kwargs,
+    require_explicit_text_encoder_loras,
+    strict_text_encoder_targets,
+)
 from toolkit.lorm import convert_diffusers_unet_to_lorm, count_parameters, print_lorm_extract_details, \
     lorm_ignore_if_contains, lorm_parameter_threshold, LORM_TARGET_REPLACE_MODULE
 from toolkit.lycoris_special import LycorisSpecialNetwork
@@ -70,6 +84,10 @@ import diffusers
 import hashlib
 
 from toolkit.util.blended_blur_noise import get_blended_blur_noise
+from toolkit.training_semantics import (
+    balanced_timestep_randint_bounds,
+    pyramid_noise_like,
+)
 from toolkit.util.get_model import get_model_class
 from toolkit.basic import flush
 
@@ -94,6 +112,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.start_step = 0
         self.epoch_num = 0
         self.last_save_step = 0
+        self._sn56_resume_checkpoint_path = None
         # start at 1 so we can do a sample at the start
         self.grad_accumulation_step = 1
         # if true, then we do not do an optimizer step. We are accumulating gradients
@@ -499,6 +518,19 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if not os.path.exists(self.save_root):
             os.makedirs(self.save_root, exist_ok=True)
 
+        component_consistent_recovery = (
+            self.ema is not None
+            and component_consistent_ema_recovery_enabled(self.train_config)
+        )
+        ema_transaction_path = os.path.join(
+            self.save_root, EMA_RESUME_TRANSACTION_FILENAME
+        )
+        if component_consistent_recovery:
+            # The transaction JSON is the commit marker. Remove it before any
+            # checkpoint or fixed-name sidecar can be replaced so an
+            # interrupted save cannot pair files from different generations.
+            invalidate_ema_resume_transaction(ema_transaction_path)
+
         step_num = ''
         if step is not None:
             self.last_save_step = step
@@ -662,6 +694,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     get_torch_dtype(self.save_config.dtype)
                 )
 
+        checkpoint_file_path = file_path
+
         # save learnable params as json if we have thim
         if self.snr_gos:
             json_data = {
@@ -674,19 +708,22 @@ class BaseSDTrainProcess(BaseTrainProcess):
             with open(path_to_save, 'w') as f:
                 json.dump(json_data, f, indent=4)
         
-        print_acc(f"Saved checkpoint to {file_path}")
+        print_acc(f"Saved checkpoint to {checkpoint_file_path}")
 
         # save optimizer
+        optimizer_state_saved = False
+        optimizer_state_file_path = os.path.join(self.save_root, 'optimizer.pt')
         if self.optimizer is not None:
             try:
                 filename = f'optimizer.pt'
-                file_path = os.path.join(self.save_root, filename)
+                file_path = optimizer_state_file_path
                 try:
                     state_dict = unwrap_model(self.optimizer).state_dict()
                 except Exception as e:
                     state_dict = self.optimizer.state_dict()
                 torch.save(state_dict, file_path)
                 print_acc(f"Saved optimizer to {file_path}")
+                optimizer_state_saved = True
             except Exception as e:
                 print_acc(e)
                 print_acc("Could not save optimizer")
@@ -696,6 +733,27 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         if self.ema is not None:
             self.ema.train()
+            if optimizer_state_saved and component_consistent_recovery:
+                ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
+                try:
+                    save_ema_state(self.ema, ema_state_file_path)
+                    print_acc(f"Saved EMA state to {ema_state_file_path}")
+                    save_ema_resume_transaction(
+                        checkpoint_path=checkpoint_file_path,
+                        optimizer_path=optimizer_state_file_path,
+                        ema_path=ema_state_file_path,
+                        transaction_path=ema_transaction_path,
+                        step=self.step_num,
+                    )
+                    print_acc(
+                        "Committed component-consistent EMA/optimizer generation to "
+                        f"{ema_transaction_path}"
+                    )
+                except Exception as e:
+                    print_acc(e)
+                    print_acc(
+                        "Could not commit component-consistent EMA/optimizer generation"
+                    )
         flush()
 
     # Called before the model is loaded
@@ -1000,6 +1058,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     batch_size=batch_size,
                     noise_offset=self.train_config.noise_offset,
                 ).to(self.device_torch, dtype=dtype)
+
+        noise = pyramid_noise_like(
+            noise,
+            iterations=self.train_config.multires_noise_iterations,
+            discount=self.train_config.multires_noise_discount,
+        )
         
         if self.train_config.blended_blur_noise:
             noise = get_blended_blur_noise(
@@ -1278,12 +1342,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         timestep_indices = torch.ones((batch_size,), device=self.device_torch) * min_noise_steps
                     else:
                         # todo, some schedulers use indices, otheres use timesteps. Not sure what to do here
-                        min_idx = min_noise_steps + 1
-                        max_idx = max_noise_steps - 1
-                        if self.train_config.noise_scheduler == 'flowmatch':
-                            # flowmatch uses indices, so we need to use indices
-                            min_idx = min_noise_steps
-                            max_idx = max_noise_steps
+                        min_idx, max_idx = balanced_timestep_randint_bounds(
+                            min_noise_steps=min_noise_steps,
+                            max_noise_steps=max_noise_steps,
+                            noise_scheduler=self.train_config.noise_scheduler,
+                            timestep_type=self.train_config.timestep_type,
+                        )
                         timestep_indices = torch.randint(
                             min_idx,
                             max_idx,
@@ -1618,6 +1682,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
             custom_pipeline=self.custom_pipeline,
             noise_scheduler=sampler,
         )
+        self.sd.sn56_krea_comfy_text_encoder_export = bool(
+            self.train_config.sn56_strict_krea_fields
+            and self.train_config.sn56_krea_comfy_text_encoder_export
+        )
         
         self.hook_after_sd_init_before_load()
         # run base sd process run
@@ -1763,6 +1831,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 
                 if hasattr(self.sd, 'target_lora_modules'):
                     network_kwargs['target_lin_modules'] = self.sd.target_lora_modules
+                explicit_text_encoder_targets = strict_text_encoder_targets(
+                    self.train_config,
+                    getattr(self.sd, 'target_text_encoder_lora_modules', None),
+                )
+                if explicit_text_encoder_targets is not None:
+                    network_kwargs['target_text_encoder_modules'] = list(
+                        explicit_text_encoder_targets
+                    )
 
                 self.network = NetworkClass(
                     text_encoder=text_encoder,
@@ -1794,6 +1870,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     is_transformer=self.sd.is_transformer,
                     base_model=self.sd,
                     **network_kwargs
+                )
+
+                require_explicit_text_encoder_loras(
+                    train_text_encoder=self.train_config.train_text_encoder,
+                    explicit_targets=explicit_text_encoder_targets,
+                    created_modules=len(
+                        getattr(self.network, 'text_encoder_loras', ())
+                    ),
                 )
 
 
@@ -1833,10 +1917,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 flush()
 
                 # LyCORIS doesnt have default_lr
-                config = {
-                    'text_encoder_lr': self.train_config.lr,
-                    'unet_lr': self.train_config.lr,
-                }
+                config = lora_optimizer_lr_kwargs(self.train_config)
                 sig = inspect.signature(self.network.prepare_optimizer_params)
                 if 'default_lr' in sig.parameters:
                     config['default_lr'] = self.train_config.lr
@@ -1862,6 +1943,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     print_acc(f"#### IMPORTANT RESUMING FROM {latest_save_path} ####")
                     print_acc(f"Loading from {latest_save_path}")
                     extra_weights = self.load_weights(latest_save_path)
+                    pretrained_lora_path = self.network_config.pretrained_lora_path
+                    is_pretrained_bootstrap = (
+                        pretrained_lora_path is not None
+                        and os.path.realpath(latest_save_path)
+                        == os.path.realpath(pretrained_lora_path)
+                    )
+                    if not is_pretrained_bootstrap:
+                        self._sn56_resume_checkpoint_path = latest_save_path
                     self.network.multiplier = 1.0
                 
                 if self.network_config.layer_offloading:
@@ -1946,11 +2035,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # params = self.get_params()
             if len(params) == 0:
                 # will only return savable weights and ones with grad
+                optimizer_lrs = lora_optimizer_lr_kwargs(self.train_config)
                 params = self.sd.prepare_optimizer_params(
                     unet=self.train_config.train_unet,
                     text_encoder=self.train_config.train_text_encoder,
-                    text_encoder_lr=self.train_config.lr,
-                    unet_lr=self.train_config.lr,
+                    text_encoder_lr=optimizer_lrs['text_encoder_lr'],
+                    unet_lr=optimizer_lrs['unet_lr'],
                     default_lr=self.train_config.lr,
                     refiner=self.train_config.train_refiner and self.sd.refiner_unet is not None,
                     refiner_lr=self.train_config.refiner_lr,
@@ -1989,8 +2079,36 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.optimizer.enable_paramiter_swapping(self.train_config.paramiter_swapping_factor)
 
         # check if it exists
+        optimizer_state_loaded = False
         optimizer_state_filename = f'optimizer.pt'
         optimizer_state_file_path = os.path.join(self.save_root, optimizer_state_filename)
+        component_consistent_recovery = component_consistent_ema_recovery_enabled(
+            self.train_config
+        )
+        ema_state_file_path = os.path.join(self.save_root, 'ema.pt')
+        ema_transaction_path = os.path.join(
+            self.save_root, EMA_RESUME_TRANSACTION_FILENAME
+        )
+        recovery_sidecars_present = any(
+            os.path.exists(path)
+            for path in (
+                optimizer_state_file_path,
+                ema_state_file_path,
+                ema_transaction_path,
+            )
+        )
+        component_consistent_recovery_attempt = component_consistent_recovery and (
+            self._sn56_resume_checkpoint_path is not None
+            or recovery_sidecars_present
+        )
+        if component_consistent_recovery_attempt:
+            require_component_consistent_ema_recovery(
+                checkpoint_path=self._sn56_resume_checkpoint_path,
+                optimizer_path=optimizer_state_file_path,
+                ema_path=ema_state_file_path,
+                transaction_path=ema_transaction_path,
+                expected_step=self.step_num,
+            )
         if os.path.exists(optimizer_state_file_path):
             # try to load
             # previous param groups
@@ -2004,6 +2122,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if self.network.did_change_weights:
                     # do not load optimizer if the network changed, it will result in
                     # a double state that will oom.
+                    if component_consistent_recovery_attempt:
+                        raise RuntimeError(
+                            "Component-consistent EMA/optimizer recovery cannot "
+                            "continue after network weights changed shape"
+                        )
                     load_optimizer = False
 
             if load_optimizer:
@@ -2012,8 +2135,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     optimizer_state_dict = torch.load(optimizer_state_file_path, weights_only=True)
                     optimizer.load_state_dict(optimizer_state_dict)
                     del optimizer_state_dict
+                    optimizer_state_loaded = True
                     flush()
                 except Exception as e:
+                    if component_consistent_recovery_attempt:
+                        raise RuntimeError(
+                            "Component-consistent EMA/optimizer recovery could "
+                            "not load the committed optimizer state"
+                        ) from e
                     print_acc(f"Failed to load optimizer state from {optimizer_state_file_path}")
                     print_acc(e)
 
@@ -2029,6 +2158,23 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         # set up the ema now that the optimizer (and its params) are ready
         self.setup_ema()
+        if (
+            self.ema is not None
+            and optimizer_state_loaded
+            and component_consistent_recovery_attempt
+        ):
+            try:
+                print_acc(f"Loading EMA state from {ema_state_file_path}")
+                load_ema_state(self.ema, ema_state_file_path)
+                print_acc(f"Loaded EMA state from {ema_state_file_path}")
+            except Exception as error:
+                # The optimizer has already mutated in-memory state. A
+                # generation that passed byte validation but cannot restore
+                # topology must abort rather than continue with mixed state.
+                raise RuntimeError(
+                    "Validated component-consistent EMA/optimizer recovery "
+                    "generation could not load EMA state"
+                ) from error
 
         lr_scheduler_params = self.train_config.lr_scheduler_params
 
