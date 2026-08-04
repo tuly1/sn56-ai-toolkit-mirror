@@ -8,6 +8,7 @@ import torchaudio
 
 from toolkit.audio.album_artwork import add_album_artwork
 from toolkit.prompt_utils import PromptEmbeds
+from toolkit.sn56_config_validation import validate_strict_krea_train_fields
 from toolkit.training_semantics import validate_multires_noise_config
 from torchao.quantization.quant_primitives import _DTYPE_TO_BIT_WIDTH
 
@@ -353,6 +354,8 @@ LossTarget = Literal['noise', 'source', 'unaugmented', 'differential_noise']
 
 class TrainConfig:
     def __init__(self, **kwargs):
+        validate_strict_krea_train_fields(kwargs)
+        self.sn56_strict_krea_fields = kwargs.get('sn56_strict_krea_fields', False)
         self.noise_scheduler = kwargs.get('noise_scheduler', 'ddpm')
         self.content_or_style: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.content_or_style_reg: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')

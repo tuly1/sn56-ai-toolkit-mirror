@@ -1,10 +1,95 @@
 import math
+from types import MappingProxyType
 from typing import Union
 from torch.distributions import LogNormal
 from diffusers import FlowMatchEulerDiscreteScheduler
 import torch
 import numpy as np
 from toolkit.timestep_weighing.default_weighing_scheme import default_weighing_scheme
+
+
+# Source-bound evaluator contract.  G.O.D fixes the Krea evaluator to 25 Euler
+# steps, Comfy's "simple" scheduler, and denoise 0.8.  At the pinned ComfyUI
+# commit, Krea2 uses ModelSamplingFlux(shift=1.15, timesteps=10_000), while
+# KSampler expands partial denoise to int(25 / 0.8) == 31 steps and keeps the
+# final 25 non-zero sigmas.  Keep these identities next to the implementation so
+# an upstream evaluator change cannot be mistaken for the same schedule.
+KREA2_EVAL_SCHEDULE_PROVENANCE = MappingProxyType({
+    "god_commit": "b026da04b6179cf82945e8736590dd923114342b",
+    "god_workflow": "validator/evaluation/comfy_workflows/lora_krea2.json",
+    "god_constants": "validator/evaluation/constants.py",
+    "comfyui_commit": "091b70edda0c062fc9338a1d7e8e2f94f4c0ad0b",
+    "comfyui_scheduler": "comfy/samplers.py:simple_scheduler",
+    "comfyui_model_sampling": "comfy/model_sampling.py:ModelSamplingFlux",
+    "steps": 25,
+    "denoise": 0.8,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "model_sampling_shift": 1.15,
+    "model_sampling_grid_steps": 10_000,
+})
+
+
+def get_krea2_eval_sigmas(device="cpu") -> torch.Tensor:
+    """Derive the exact 25 non-zero evaluator sigma levels on float32 CPU.
+
+    The operation order mirrors the two pinned ComfyUI code paths rather than
+    interpolating a hand-copied list.  Derivation happens on CPU first to keep
+    the result deterministic across accelerator backends, then moves to the
+    requested device.
+    """
+
+    steps = KREA2_EVAL_SCHEDULE_PROVENANCE["steps"]
+    denoise = KREA2_EVAL_SCHEDULE_PROVENANCE["denoise"]
+    grid_steps = KREA2_EVAL_SCHEDULE_PROVENANCE["model_sampling_grid_steps"]
+    shift = KREA2_EVAL_SCHEDULE_PROVENANCE["model_sampling_shift"]
+
+    # ComfyUI KSampler.set_steps: new_steps = int(steps / denoise).
+    expanded_steps = int(steps / denoise)
+
+    # ComfyUI ModelSamplingFlux.set_parameters and flux_time_shift.
+    model_t = torch.arange(1, grid_steps + 1, dtype=torch.float32) / grid_steps
+    exp_shift = math.exp(shift)
+    model_sigmas = exp_shift / (exp_shift + (1.0 / model_t - 1.0))
+
+    # ComfyUI simple_scheduler indexes the model grid with Python int/floor.
+    stride = len(model_sigmas) / expanded_steps
+    simple_indices = torch.tensor(
+        [-(1 + int(index * stride)) for index in range(expanded_steps)],
+        dtype=torch.long,
+    )
+    simple_sigmas = model_sigmas[simple_indices]
+    simple_sigmas = torch.cat(
+        [simple_sigmas, torch.zeros(1, dtype=simple_sigmas.dtype)]
+    )
+
+    # ComfyUI KSampler keeps sigmas[-(steps + 1):] for partial denoise.  The
+    # final zero is an inference terminator, not a training-noise level.
+    active_sigmas = simple_sigmas[-(steps + 1):-1]
+    if len(active_sigmas) != steps:
+        raise RuntimeError("Krea evaluator sigma derivation produced the wrong size")
+    return active_sigmas.to(device=device)
+
+
+def _expand_sigma_levels(sigmas: torch.Tensor, num_timesteps: int) -> torch.Tensor:
+    """Repeat sigma levels as evenly as possible over a training index grid."""
+
+    if isinstance(num_timesteps, bool) or not isinstance(num_timesteps, int):
+        raise ValueError("num_timesteps must be a positive integer")
+    if num_timesteps <= 0:
+        raise ValueError("num_timesteps must be a positive integer")
+
+    # Integer arithmetic makes the allocation deterministic.  For the normal
+    # 1,000-index training grid, every one of the 25 evaluator levels appears
+    # exactly 40 times; uniform random index sampling is therefore uniform over
+    # the evaluator's active sigma levels.
+    level_indices = torch.div(
+        torch.arange(num_timesteps, device=sigmas.device, dtype=torch.long)
+        * len(sigmas),
+        num_timesteps,
+        rounding_mode="floor",
+    )
+    return sigmas[level_indices]
 
 
 def calculate_shift(
@@ -79,8 +164,14 @@ class CustomFlowMatchEulerDiscreteScheduler(FlowMatchEulerDiscreteScheduler):
         sigmas = self.sigmas.to(device=device, dtype=dtype)
         schedule_timesteps = self.timesteps.to(device)
         timesteps = timesteps.to(device)
-        step_indices = [(schedule_timesteps == t).nonzero().item()
-                        for t in timesteps]
+        step_indices = []
+        for timestep in timesteps:
+            matches = (schedule_timesteps == timestep).nonzero().flatten()
+            if matches.numel() == 0:
+                raise ValueError(f"Timestep {timestep.item()} is not in the schedule")
+            # krea2_eval_sigmas deliberately repeats each evaluator level.  All
+            # matching entries carry the same sigma, so the first is canonical.
+            step_indices.append(matches[0].item())
 
         sigma = sigmas[step_indices].flatten()
         while len(sigma.shape) < n_dim:
@@ -131,6 +222,16 @@ class CustomFlowMatchEulerDiscreteScheduler(FlowMatchEulerDiscreteScheduler):
             self.timesteps = timesteps.to(device=device)
 
             return timesteps
+        elif timestep_type == 'krea2_eval_sigmas':
+            evaluator_sigmas = get_krea2_eval_sigmas(device=device)
+            sigmas = _expand_sigma_levels(evaluator_sigmas, num_timesteps)
+            timesteps = sigmas * self.config.num_train_timesteps
+
+            self.timesteps = timesteps.to(device=device)
+            self.sigmas = torch.cat(
+                [sigmas, torch.zeros(1, device=device, dtype=sigmas.dtype)]
+            )
+            return self.timesteps
         elif timestep_type in ['flux_shift', 'lumina2_shift', 'shift']:
             # matches inference dynamic shifting
             timesteps = np.linspace(
