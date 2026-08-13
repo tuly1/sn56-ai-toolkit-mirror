@@ -38,6 +38,10 @@ STRICT_KREA_TRAIN_FIELDS = frozenset(
         "force_first_sample",
         "disable_sampling",
         "dtype",
+        "diff_output_preservation",
+        "diff_output_preservation_multiplier",
+        "diff_output_preservation_class",
+        "switch_boundary_every",
         "loss_type",
         "do_differential_guidance",
         "differential_guidance_scale",
@@ -84,6 +88,42 @@ def validate_strict_krea_train_fields(kwargs: Mapping[str, Any]) -> None:
             "Unknown score-critical Krea train field(s): "
             + ", ".join(unknown_fields)
         )
+
+    diff_output_preservation = kwargs.get("diff_output_preservation", False)
+    if not isinstance(diff_output_preservation, bool):
+        raise ValueError("diff_output_preservation must be a boolean")
+
+    diff_output_preservation_multiplier = kwargs.get(
+        "diff_output_preservation_multiplier", 1.0
+    )
+    if isinstance(diff_output_preservation_multiplier, bool) or not isinstance(
+        diff_output_preservation_multiplier, (int, float)
+    ):
+        raise ValueError(
+            "diff_output_preservation_multiplier must be a finite non-negative number"
+        )
+    try:
+        multiplier_is_finite = math.isfinite(diff_output_preservation_multiplier)
+    except (OverflowError, TypeError):
+        multiplier_is_finite = False
+    if not multiplier_is_finite or diff_output_preservation_multiplier < 0:
+        raise ValueError(
+            "diff_output_preservation_multiplier must be a finite non-negative number"
+        )
+
+    diff_output_preservation_class = kwargs.get(
+        "diff_output_preservation_class", ""
+    )
+    if not isinstance(diff_output_preservation_class, str):
+        raise ValueError("diff_output_preservation_class must be a string")
+
+    switch_boundary_every = kwargs.get("switch_boundary_every", 1)
+    if (
+        isinstance(switch_boundary_every, bool)
+        or not isinstance(switch_boundary_every, int)
+        or switch_boundary_every < 1
+    ):
+        raise ValueError("switch_boundary_every must be a positive integer")
 
     timestep_type = kwargs.get("timestep_type", "sigmoid")
     if timestep_type not in STRICT_KREA_TIMESTEP_TYPES:

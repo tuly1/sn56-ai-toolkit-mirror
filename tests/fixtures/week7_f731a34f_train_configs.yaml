@@ -1,0 +1,73 @@
+# Static semantic capture of the TrainConfig nodes emitted by Forge f731a34f for
+# the owned bridge and A-D launch cells. The generated-YAML hashes were
+# mechanically reproduced with run_hke_factorial._generated_config_bytes; this
+# runtime-side fixture complements, but does not replace, a live cross-repo
+# generator-to-TrainConfig integration test. YAML aliases only remove duplicate
+# presentation and expand to the exact captured mappings on load.
+source:
+  forge_commit: f731a34f460aa61f3e6abf6d5292dcec0aecbc34
+  owned_runtime_commit: 71e133b4e73a716d1094f22355a46be07953b828
+  base_template: forge/templates/base_diffusion_krea2.yaml
+  generator: ops/experiments/week7/run_hke_factorial.py
+  dataset_size: 10
+  hours_to_complete: 0.75
+configs:
+  bridge-owned:
+    generated_yaml_sha256: 24693563c69d3a0a92e0a484ecebc3f023767a131a40700c8fab67a83214ecfd
+    train_sha256: 85e7c78cd86812e4ad8ebca3e84293f1ad1af882c9ae62da54e895e5c92916a0
+    train: &mae_no_multires
+      batch_size: 1
+      bypass_guidance_embedding: false
+      steps: 1200
+      gradient_accumulation: 1
+      train_unet: true
+      train_text_encoder: false
+      gradient_checkpointing: true
+      noise_scheduler: flowmatch
+      optimizer: adamw8bit
+      timestep_type: linear
+      content_or_style: balanced
+      optimizer_params:
+        weight_decay: 0.0001
+      unload_text_encoder: false
+      cache_text_embeddings: false
+      lr: 0.0001
+      ema_config:
+        use_ema: false
+        ema_decay: 0.99
+      skip_first_sample: true
+      force_first_sample: false
+      disable_sampling: true
+      dtype: bf16
+      diff_output_preservation: false
+      diff_output_preservation_multiplier: 1
+      diff_output_preservation_class: person
+      switch_boundary_every: 1
+      loss_type: mae
+      do_differential_guidance: true
+      differential_guidance_scale: 2
+      sn56_strict_krea_fields: true
+  A:
+    generated_yaml_sha256: 24693563c69d3a0a92e0a484ecebc3f023767a131a40700c8fab67a83214ecfd
+    train_sha256: 85e7c78cd86812e4ad8ebca3e84293f1ad1af882c9ae62da54e895e5c92916a0
+    train: *mae_no_multires
+  B:
+    generated_yaml_sha256: da1e093fcd4936e509ef7e0d4ec2429fdd6abbf4f666111b5fe3a4c6d7e0ee37
+    train_sha256: dd6252233775b2b9eebcc01360cc7e65210f9200c288540aecd21369b2261e33
+    train: &mse_no_multires
+      <<: *mae_no_multires
+      loss_type: mse
+  C:
+    generated_yaml_sha256: ce3932fef53495854fd88a1f7265063f81ac9541f2b67e9868a792fb0b166c55
+    train_sha256: 070bd5b8a3eca5f52f76dca7a1ff2870fe4a4e91307a4ad08863b30556c6ef0e
+    train:
+      <<: *mae_no_multires
+      multires_noise_iterations: 6
+      multires_noise_discount: 0.3
+  D:
+    generated_yaml_sha256: d43bbc061f5bf457fd5d2fa5fa3e5a87232c5d648334b4e818468de5d2310626
+    train_sha256: 617e2b9498656341ad1a07a5a450c576a25f067d745906d9896e8cc90ee20f3e
+    train:
+      <<: *mse_no_multires
+      multires_noise_iterations: 6
+      multires_noise_discount: 0.3
